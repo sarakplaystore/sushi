@@ -34,6 +34,7 @@ import {
   Infinity as InfinityIcon,
   Square,
   Heart,
+  Users,
 } from "lucide-react";
 import type { AuthStatusResponse, AuthStorageProblem } from "@/types/auth";
 import type {
@@ -100,6 +101,7 @@ import { AuthGateScreen } from "./AuthGateScreen";
 import { StorageSetupGuide } from "./StorageSetupGuide";
 import { AccountPasskeysModal } from "./AccountPasskeysModal";
 import { DonateModal } from "./DonateModal";
+import { VpsUpgradeModal } from "./VpsUpgradeModal";
 import { AiDisclaimer } from "./AiDisclaimer";
 import { DONATION_ADDRESS } from "@/lib/client/donation";
 import { SshTerminalSession } from "./SshTerminalSession";
@@ -291,20 +293,6 @@ export function SushiWorkspace() {
     }
   }, []);
 
-  /**
-   * Opens the All-hosts view on a real, reloadable URL (`/?view=hosts`). The list
-   * is an overlay on the workspace stage, so every way back to a session — the
-   * Launchpad tab, any SSH/SFTP/RDP tab, opening a host — leaves it again.
-   */
-  const enterAllHostsView = useCallback(() => {
-    allHostsViewRef.current = true;
-    setAllHostsView({ enabled: true, deepLinkHostId: null });
-    setMobileSidebarOpen(false);
-    if (typeof window !== "undefined") {
-      window.history.replaceState(null, "", `${window.location.pathname}?view=hosts`);
-    }
-  }, []);
-
   useEffect(() => {
     leaveAllHostsViewRef.current = leaveAllHostsView;
   }, [leaveAllHostsView]);
@@ -325,6 +313,7 @@ export function SushiWorkspace() {
   }, []);
 
   const [tabs, setTabs] = useState<SessionTab[]>([]);
+  const [shareRequestTab, setShareRequestTab] = useState<string | null>(null);
   const [sshTabFolders, setSshTabFolders] = useState<Array<{ id: string; name: string; tabIds: string[] }>>(() => {
     try {
       if (typeof window === "undefined") return [];
@@ -410,9 +399,10 @@ export function SushiWorkspace() {
   const [vaultModalFocusBackup, setVaultModalFocusBackup] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [donateModalOpen, setDonateModalOpen] = useState(false);
+  const [vpsUpgradeOpen, setVpsUpgradeOpen] = useState(false);
   // Do not replace in-memory data while a form is being edited.
   syncEligibleRef.current = vaultReady && !hostModalOpen &&
-    !vaultModalOpen && !accountModalOpen && !gatewayModalOpen && !donateModalOpen;
+    !vaultModalOpen && !accountModalOpen && !gatewayModalOpen && !donateModalOpen && !vpsUpgradeOpen;
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -2691,6 +2681,11 @@ export function SushiWorkspace() {
                     <HardDriveDownload className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
                     <span>Vault &amp; iCloud Drive backup <span className="mt-0.5 block text-[10px] text-slate-400">Manual encrypted file backup / restore</span></span>
                   </button>
+                  {localCaps?.mode === "vps" && <button type="button" onClick={() => {
+                    setSettingsOpen(false); setVpsUpgradeOpen(true); setMobileSidebarOpen(false);
+                  }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-white/8 focus-visible:outline-2 focus-visible:outline-[#ff6b57]">
+                    <RefreshCw className="h-4 w-4 shrink-0 text-sky-400" /> Upgrade Sushi on VPS
+                  </button>}
                   <button type="button" onClick={() => {
                     setSettingsOpen(false); setDonateModalOpen(true); setMobileSidebarOpen(false);
                   }} className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-white/8 focus-visible:outline-2 focus-visible:outline-[#ff6b57]">
@@ -2876,23 +2871,6 @@ export function SushiWorkspace() {
             );
           })}
 
-          {/* All hosts — every machine in one table, the in-app `/hosts` view.
-              Selecting any other tab leaves the list again (see selectActiveTab). */}
-          <button
-            type="button"
-            onClick={enterAllHostsView}
-            aria-current={allHostsView.enabled ? "page" : undefined}
-            title="All hosts — every machine, one table (/hosts)"
-            className={`flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-              allHostsView.enabled
-                ? "bg-[#171d2b] text-white shadow-xs"
-                : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-            }`}
-          >
-            <Server className="h-3.5 w-3.5 text-sky-400" />
-            All hosts
-          </button>
-
           <button
             type="button"
             onClick={() => {
@@ -2950,6 +2928,23 @@ export function SushiWorkspace() {
           >
             {/* Stated once in the product itself: AI-assisted, no warranty, single admin. */}
             <AiDisclaimer className="mx-auto mb-4 w-full max-w-5xl" />
+
+            {/* Sharing always uses an existing live terminal; no host credentials are put in the link. */}
+            <section aria-label="Share SSH" className="mx-auto mb-4 w-full max-w-5xl rounded-xl border border-white/10 bg-[#0c1017] px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="flex items-center gap-2 text-sm font-semibold text-white"><Users className="h-4 w-4 text-[#ff6b57]" /> Share SSH with another user</h2>
+                  <p className="mt-1 text-xs text-slate-400">Choose an open SSH terminal to create or manage its share link. Connect to a host first if none are open.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {tabs.filter((tab) => tab.protocol === "ssh").map((tab) => (
+                    <button key={tab.id} type="button" onClick={() => { selectActiveTab(tab.id); setShareRequestTab(tab.id); }} className="rounded-lg border border-[#ff6b57]/30 bg-[#ff6b57]/10 px-3 py-1.5 text-xs font-medium text-[#ff9587] hover:bg-[#ff6b57]/20">
+                      Share {tab.title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
 
             {/* Pinned hero on a phone: one tap back to the host list. */}
             {isPhoneLayout && mobileHome === "launchpad" && (
@@ -3364,6 +3359,9 @@ export function SushiWorkspace() {
                           ? "Vercel Serverless Mode"
                           : "VPS Self-Hosted Mode"}
                     </button>
+                    {localCaps?.mode === "vps" && <button type="button" onClick={() => setVpsUpgradeOpen(true)} className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/5 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/10">
+                      <RefreshCw className="h-3.5 w-3.5 text-sky-400" /> Upgrade Sushi on VPS
+                    </button>}
                     <button
                       type="button"
                       onClick={() => setDonateModalOpen(true)}
@@ -3752,14 +3750,6 @@ export function SushiWorkspace() {
                   >
                     Show quick connect
                   </button>
-                  <button
-                    type="button"
-                    className="flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1.5 text-slate-300 hover:bg-white/8"
-                    onClick={enterAllHostsView}
-                  >
-                    <Server className="h-3.5 w-3.5 text-sky-400" />
-                    All hosts &amp; API
-                  </button>
                 </div>
               </div>
             )}
@@ -3778,6 +3768,8 @@ export function SushiWorkspace() {
                 {tab.protocol === "ssh" && (
                   <SshTerminalSession
                     tabId={tab.id}
+                    openShareRequested={shareRequestTab === tab.id}
+                    onShareRequestHandled={() => setShareRequestTab(null)}
                     profile={tab.profile}
                     isActive={isActive}
                     initialPath={tab.initialPath}
@@ -3898,6 +3890,7 @@ export function SushiWorkspace() {
         }}
       />
 
+      <VpsUpgradeModal isOpen={vpsUpgradeOpen} onClose={() => setVpsUpgradeOpen(false)} />
       <DonateModal
         isOpen={donateModalOpen}
         onClose={() => setDonateModalOpen(false)}

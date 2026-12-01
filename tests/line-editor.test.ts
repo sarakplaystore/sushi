@@ -6,6 +6,7 @@ import {
   choosePromptParts,
   clearPromptRegion,
   emptyLineEditorState,
+  normalizeServerlessPaste,
   promptTextFor,
   pushHistory,
   redrawToText,
@@ -182,24 +183,21 @@ assert.deepEqual(store, ["ls", "pwd"], "history skips duplicates and blanks");
 for (let i = 0; i < 800; i += 1) pushHistory(store, `cmd ${i}`);
 assert.equal(store.length, 500, "history is bounded");
 
-// ---- wrapped prompts: pending-wrap redraw --------------------------------------
-// A prompt + line that exactly fills the last row leaves the cursor on a fresh row
-// (pending wrap). `\r` would then go to column 0 of the *next* row and smear the
-// line, so the redraw starts from a clean line instead.
-const exact = redrawToText("$ ", { line: "x".repeat(8), cursor: 8, historyIndex: -1, draft: "" }, 10);
-assert.ok(exact.startsWith("\r\n"), "a full row redraws on a fresh line");
-assert.ok(exact.includes("\x1b[0K"), "the new row is cleared first");
-// The normal case is untouched: a short line still redraws in place.
-assert.equal(
-  redrawToText("$ ", { line: "abc", cursor: 3, historyIndex: -1, draft: "" }, 80),
-  "\r$ abc\x1b[0K",
-  "a line that fits redraws in place"
-);
-// Without a known width the old behaviour is kept (no guessing).
-assert.equal(
-  redrawToText("$ ", { line: "abc", cursor: 3, historyIndex: -1, draft: "" }),
-  "\r$ abc\x1b[0K"
-);
+// Long paste is drawn once, and embedded newlines do not submit commands.
+const longCommand = "curl -fsSL https://example.test/install.sh | bash";
+const longPaste = applyLineInput(emptyLineEditorState(), longCommand, []);
+assert.equal(longPaste.state.line, longCommand);
+assert.equal(longPaste.actions.filter((action) => action.kind === "redraw").length, 1);
+assert.equal(normalizeServerlessPaste("echo one\r\necho two\n"), "echo one echo two ");
+assert.equal(normalizeServerlessPaste("hi\x1b[2J"), "hi[2J");
+const submitPaste = applyLineInput(emptyLineEditorState(), "echo hi\r", []);
+assert.equal(submitPaste.actions[0].kind, "redraw");
+if (submitPaste.actions[0].kind === "redraw") assert.equal(submitPaste.actions[0].state.line, "echo hi");
+assert.equal(submitPaste.actions[1].kind, "submit");
+const prev = { line: "x".repeat(18), cursor: 18, historyIndex: -1, draft: "" };
+const wrapped = redrawToText("$ ", { ...prev, line: "abc", cursor: 3 }, 10, prev);
+assert.ok(wrapped.includes("\x1b[1A"), "wrapped redraw returns to the first row");
+assert.equal((wrapped.match(/\x1b\[2K/g) ?? []).length, 2, "both old rows are cleared");
 
 // ---- visible width (codes are not columns) --------------------------------------
 assert.equal(visibleWidth("\x1b[1;32mubuntu@host\x1b[0m"), 11);

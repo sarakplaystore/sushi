@@ -86,6 +86,7 @@ import {
   emptyLineEditorState,
   pushHistory,
   redrawToText,
+  normalizeServerlessPaste,
   type LineEditorState,
 } from "@/lib/client/line-editor";
 import {
@@ -1871,6 +1872,7 @@ export function SshTerminalSession({
     setStreamingStdinBlocked(false);
     let resizeObserver: ResizeObserver | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
+    let removePasteListener: (() => void) | null = null;
 
     async function initSession() {
       if (!containerRef.current) return;
@@ -2101,11 +2103,13 @@ export function SshTerminalSession({
         );
         lineEditorRef.current = nextEditor;
 
+        let renderedEditor = editorState;
         for (const action of actions) {
           if (action.kind === "redraw") {
             // The prompt text is what the editor must erase back to; it is stable
             // for the life of a line (root mode changes it only between lines).
-            term.write(redrawToText(promptTextRef.current, nextEditor));
+            term.write(redrawToText(promptTextRef.current, action.state, term.cols, renderedEditor));
+            renderedEditor = action.state;
             continue;
           }
           if (action.kind === "interrupt") {
@@ -2117,9 +2121,10 @@ export function SshTerminalSession({
           if (action.kind === "clear-screen") {
             term.clear();
             writePrompt(term);
-            term.write(nextEditor.line);
-            const back = nextEditor.line.length - nextEditor.cursor;
+            term.write(action.state.line);
+            const back = action.state.line.length - action.state.cursor;
             if (back > 0) term.write(`\x1b[${back}D`);
+            renderedEditor = action.state;
             continue;
           }
           if (action.kind === "eof") {
@@ -2142,6 +2147,22 @@ export function SshTerminalSession({
       };
       termInputHandlerRef.current = handleTermData;
       term.onData(handleTermData);
+
+      // At the serverless prompt xterm normally delivers a paste as ordinary
+      // keystrokes. Intercept it once so pasted newlines cannot submit several
+      // commands, and let the real PTY / running programs handle their own paste.
+      const pasteContainer = containerRef.current;
+      const onPaste = (event: ClipboardEvent) => {
+        if (modeRef.current !== "serverless" || execBusyRef.current || secretPromptRef.current ||
+            connectingRef.current || connectFailureRef.current || !event.clipboardData) return;
+        const text = event.clipboardData.getData("text/plain");
+        if (!text) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleTermData(normalizeServerlessPaste(text));
+      };
+      pasteContainer.addEventListener("paste", onPaste, true);
+      removePasteListener = () => pasteContainer.removeEventListener("paste", onPaste, true);
 
       const switchToServerlessShell = (notice?: string) => {
         ptyReadyRef.current = false;
@@ -2580,6 +2601,7 @@ export function SshTerminalSession({
       clearPtyControlTimer();
       if (pingInterval) clearInterval(pingInterval);
       resizeObserver?.disconnect();
+      removePasteListener?.();
       abortExecRef.current?.abort();
       wsRef.current?.close();
       termRef.current?.dispose();

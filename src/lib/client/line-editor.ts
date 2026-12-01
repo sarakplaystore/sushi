@@ -49,13 +49,13 @@ export interface LineEditorState {
 
 export type LineEditorAction =
   /** The visible line changed: erase what is on screen and draw it again. */
-  | { kind: "redraw" }
+  | { kind: "redraw"; state: LineEditorState }
   /** Enter: run `line` (already recorded in history by the caller). */
   | { kind: "submit"; line: string }
   /** Ctrl+C. */
   | { kind: "interrupt" }
   /** Ctrl+L. */
-  | { kind: "clear-screen" }
+  | { kind: "clear-screen"; state: LineEditorState }
   /** Ctrl+D on an empty line / `exit` — the caller decides what closing means. */
   | { kind: "eof" };
 
@@ -70,6 +70,11 @@ export function emptyLineEditorState(): LineEditorState {
 
 /** Longest line we keep in the buffer (protects the terminal from a paste bomb). */
 export const MAX_LINE_LENGTH = 8_192;
+
+/** Safe single-line paste at the serverless prompt; Enter still runs explicitly. */
+export function normalizeServerlessPaste(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, " ").replace(/[\x00-\x1f\x7f]/g, "");
+}
 
 /** How many lines of history the editor keeps. */
 export const MAX_HISTORY = 500;
@@ -218,36 +223,36 @@ export function applyLineInput(
       case CSI_ARROW_UP:
       case SS3_ARROW_UP:
         historyUp();
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case CSI_ARROW_DOWN:
       case SS3_ARROW_DOWN:
         historyDown();
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case CSI_ARROW_LEFT:
       case SS3_ARROW_LEFT:
         state = moveTo(state, state.cursor - 1);
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case CSI_ARROW_RIGHT:
       case SS3_ARROW_RIGHT:
         state = moveTo(state, state.cursor + 1);
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case "\x1b[H":
       case "\x1bOH":
       case "\x1b[1~":
       case "\x1b[7~":
         state = moveTo(state, 0);
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case "\x1b[F":
       case "\x1bOF":
       case "\x1b[4~":
       case "\x1b[8~":
         state = moveTo(state, state.line.length);
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case "\x1b[3~": {
         // Delete: remove the character under the caret.
@@ -257,18 +262,18 @@ export function applyLineInput(
             line: state.line.slice(0, state.cursor) + state.line.slice(state.cursor + 1),
           };
         }
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       }
       case "\x1b[1;5D":
       case "\x1b[5D":
         state = moveTo(state, previousWordStart(state.line, state.cursor));
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case "\x1b[1;5C":
       case "\x1b[5C":
         state = moveTo(state, nextWordEnd(state.line, state.cursor));
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case "\x1b[200~":
       case "\x1b[201~":
@@ -276,16 +281,16 @@ export function applyLineInput(
       case "\x1bb":
       case "\x1bB":
         state = moveTo(state, previousWordStart(state.line, state.cursor));
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       case "\x1bf":
       case "\x1bF":
         state = moveTo(state, nextWordEnd(state.line, state.cursor));
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
       default:
         // Unknown escape: swallow it. It must never be typed as text.
-        produced.push({ kind: "redraw" });
+        produced.push({ kind: "redraw", state });
         return produced;
     }
   };
@@ -300,7 +305,7 @@ export function applyLineInput(
       const body = end === -1 ? input.slice(index + PASTE_START.length) : input.slice(index + PASTE_START.length, end);
       const pasted = insertPrintable(state, body.replace(/\r\n?/g, " "));
       state = { ...pasted };
-      actions.push({ kind: "redraw" });
+      actions.push({ kind: "redraw", state });
       index = end === -1 ? input.length : end + PASTE_END.length;
       continue;
     }
@@ -359,7 +364,7 @@ export function applyLineInput(
             cursor: state.cursor - 1,
           };
         }
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       }
@@ -376,32 +381,32 @@ export function applyLineInput(
         break;
       case "\x01": // Ctrl+A
         state = moveTo(state, 0);
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       case "\x05": // Ctrl+E
         state = moveTo(state, state.line.length);
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       case "\x02": // Ctrl+B
         state = moveTo(state, state.cursor - 1);
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       case "\x06": // Ctrl+F
         state = moveTo(state, state.cursor + 1);
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       case "\x0b": // Ctrl+K — kill to end of line
         state = { ...state, line: state.line.slice(0, state.cursor) };
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       case "\x15": // Ctrl+U — kill the whole line
         state = { ...state, line: "", cursor: 0 };
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       case "\x17": { // Ctrl+W — kill previous word
@@ -411,18 +416,18 @@ export function applyLineInput(
           line: state.line.slice(0, start) + state.line.slice(state.cursor),
           cursor: start,
         };
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       }
       case "\x0c": // Ctrl+L
-        actions.push({ kind: "clear-screen" });
+        actions.push({ kind: "clear-screen", state });
         index += 1;
         continue;
       case "\t": {
         // Tab is a literal tab: the remote shell's completion cannot run here.
         state = insertText(state, "\t");
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
         index += 1;
         continue;
       }
@@ -435,7 +440,7 @@ export function applyLineInput(
       const next = insertText(state, ch);
       if (next !== state) {
         state = next;
-        actions.push({ kind: "redraw" });
+        actions.push({ kind: "redraw", state });
       }
       index += 1;
       continue;
@@ -445,7 +450,18 @@ export function applyLineInput(
     index += 1;
   }
 
-  return { state, actions };
+  // A pasted chunk can contain thousands of characters. Repainting the final
+  // line once per character repeats it across wrapped terminal rows and blocks
+  // the UI. Preserve non-redraw actions and only keep the last adjacent redraw.
+  const compact: LineEditorAction[] = [];
+  for (const action of actions) {
+    if (action.kind === "redraw" && compact[compact.length - 1]?.kind === "redraw") {
+      compact[compact.length - 1] = action;
+    } else {
+      compact.push(action);
+    }
+  }
+  return { state, actions: compact };
 }
 
 /** Printable width of a string after removing SGR/CSI colour sequences. */
@@ -460,28 +476,43 @@ export function visibleWidth(text: string): number {
  * Returns the escape sequence that returns the caret to the prompt column, then
  * redraws prompt + line and puts the cursor back where it belongs.
  *
- * `cols` is the terminal width: when prompt + line exactly fills the last row,
- * the real terminal has already wrapped the cursor onto the next line (a pending
- * wrap), so `\r` and the "move back N columns" count would be off by one row and
- * the line would smear. In that case the redraw starts from a fresh line instead.
+ * When the previous state and terminal width are known, erase the old wrapped
+ * rows and restore the caret on the correct row and column.
  */
 export function redrawToText(
   promptText: string,
   state: LineEditorState,
-  cols?: number
+  cols?: number,
+  previous?: LineEditorState
 ): string {
   const promptWidth = visibleWidth(promptText);
-  const used = promptWidth + state.line.length;
-
-  if (cols && cols > 0 && used > 0 && used % cols === 0) {
-    // The cursor sits on a fresh row: reprint on a clean line, then walk the
-    // caret back from the end of the printed text.
+  const width = cols && cols > 0 ? cols : 0;
+  if (!width || !previous) {
     const tail = state.line.length - state.cursor;
-    return `\r\n${promptText}${state.line}\x1b[0K${tail > 0 ? `\x1b[${tail}D` : ""}`;
+    return `\r${promptText}${state.line}\x1b[0K${tail > 0 ? `\x1b[${tail}D` : ""}`;
   }
 
-  const tail = state.line.length - state.cursor;
-  return `\r${promptText}${state.line}\x1b[0K${tail > 0 ? `\x1b[${tail}D` : ""}`;
+  // xterm keeps the cursor in the last column when a row is exactly full
+  // (pending wrap); the next printable character moves to the next row.
+  const position = (offset: number) => {
+    if (offset > 0 && offset % width === 0) return { row: offset / width - 1, col: width - 1 };
+    return { row: Math.floor(offset / width), col: offset % width };
+  };
+  const oldCursor = position(promptWidth + previous.cursor);
+  const oldEnd = position(promptWidth + previous.line.length);
+  const newCursor = position(promptWidth + state.cursor);
+  const newEnd = position(promptWidth + state.line.length);
+  const parts = ["\r"];
+  if (oldCursor.row > 0) parts.push(`\x1b[${oldCursor.row}A`);
+  for (let row = 0; row <= oldEnd.row; row++) {
+    parts.push("\x1b[2K");
+    if (row < oldEnd.row) parts.push("\x1b[1B");
+  }
+  if (oldEnd.row > 0) parts.push(`\x1b[${oldEnd.row}A`);
+  parts.push("\r", promptText, state.line, "\r");
+  if (newEnd.row > newCursor.row) parts.push(`\x1b[${newEnd.row - newCursor.row}A`);
+  if (newCursor.col > 0) parts.push(`\x1b[${newCursor.col}C`);
+  return parts.join("");
 }
 
 /** Which pieces of `user@host:path$` are worth showing in a pane this wide. */

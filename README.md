@@ -483,6 +483,18 @@ If Docker is missing, the installer downloads Docker's official convenience
 script and runs it with administrator privileges. Review the script and Docker's
 installation documentation first if required by your security policy.
 
+When an existing installation is found, an interactive rerun offers to reinstall
+Sushi while preserving `.env`, the encrypted vault and data volumes. Confirm to
+recreate the Docker services (or rebuild the Node installation), then press Enter
+to keep the saved port or enter a new one. Choose the **same installation method**
+and directory as before; switching methods can leave the old service running or
+use a different data store. Back up configuration and data first. Reinstallation
+disconnects active sessions; the checkout and its local modifications are not
+deleted. For Node installations, stop the existing service yourself first. If you
+change the port, update your firewall and any existing reverse proxy. For an
+unattended reinstall, use `--reinstall --yes` with `--dir`, the original method
+and optionally `--port`; `--yes` alone does not select reinstall.
+
 Before changing project files, the installer checks that Docker's daemon and Compose
 are reachable. If a container named `sushi` is already running, it warns that a
 restart can terminate active SSH sessions and asks for confirmation. On an

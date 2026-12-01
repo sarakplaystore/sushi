@@ -42,6 +42,7 @@ MODE="build"          # the effective install method (build | prebuilt | node)
 INSTALL_DIR="${SUSHI_DIR:-$PWD/sushi}"
 WAIT_SECONDS=180
 ASSUME_YES=0
+REINSTALL=0
 COMPOSE_KIND=""
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -58,6 +59,7 @@ Usage: bash install-vps.sh [options]
   --port PORT       Web UI port (1–65535; default 3000)
   --dir PATH        Install directory (default ./sushi)
   --yes             Allow restarting an existing running Sushi container
+  --reinstall       Recreate the existing installation, preserving data and configuration
   --build           Build the image from source with Docker Compose
   --prebuilt        Pull the published image instead of building (fastest)
   --node            Install with Node.js instead of Docker
@@ -80,6 +82,7 @@ while [ $# -gt 0 ]; do
     --node) FORCED_METHOD="node"; shift ;;
     --timeout) [ $# -ge 2 ] || die "--timeout requires a value"; WAIT_SECONDS="$2"; shift 2 ;;
     --yes) ASSUME_YES=1; shift ;;
+    --reinstall) REINSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1 (try --help)" ;;
   esac
@@ -131,7 +134,11 @@ choose_port() {
     fi
     if [ -n "$tty_input" ]; then
       while :; do
-        printf 'Web UI port [%s]: ' "$default" >&2
+        if [ "$REINSTALL" -eq 1 ]; then
+          printf 'Web UI port [%s] (Enter to keep, or type a new port): ' "$default" >&2
+        else
+          printf 'Web UI port [%s]: ' "$default" >&2
+        fi
         IFS= read -r answer <"$tty_input" || die "Port selection cancelled."
         PORT="${answer:-$default}"
         valid_port "$PORT" && break
@@ -144,8 +151,42 @@ choose_port() {
   fi
   valid_port "$PORT" || die "Invalid web UI port '$PORT' (choose 1–65535)."
   PORT="$((10#$PORT))"
+  if [ "$REINSTALL" -eq 1 ] && [ -n "${existing:-}" ] && [ "$PORT" != "$existing" ]; then
+    warn "Port changed: update any existing reverse proxy and firewall rules to point to $PORT."
+  fi
 }
 
+# An existing installation is recognized by its configuration and source checkout.
+# Never remove the checkout, .env or volumes: they can contain irreplaceable data.
+choose_reinstall() {
+  local tty_input="" answer=""
+  if [ ! -f "$INSTALL_DIR/package.json" ] || [ ! -f "$INSTALL_DIR/.env" ]; then
+    [ "$REINSTALL" -eq 0 ] || die "No existing Sushi installation found at $INSTALL_DIR."
+    return 0
+  fi
+  echo "Sushi is already installed at $INSTALL_DIR."
+  if [ "$REINSTALL" -eq 1 ]; then
+    [ "$ASSUME_YES" -eq 1 ] || die "--reinstall requires --yes: recreation disconnects active sessions."
+    warn "Reinstalling application services; .env, vault and data volumes will be preserved."
+    return 0
+  fi
+  # Existing automation keeps the previous safe rerun behavior. Reinstall must
+  # be explicitly requested, and --yes alone is not consent to reinstall.
+  [ "$ASSUME_YES" -eq 0 ] || return 0
+  if [ -t 0 ]; then tty_input=/dev/stdin
+  elif ( : </dev/tty ) 2>/dev/null; then tty_input=/dev/tty
+  fi
+  [ -n "$tty_input" ] || return 0
+  warn "Reinstalling replaces application services and disconnects SSH sessions. Configuration, vault and data are kept. Back them up first."
+  printf 'Reinstall Sushi while preserving data? [y/N]: ' >&2
+  IFS= read -r answer <"$tty_input" || die "Installation cancelled; nothing was changed."
+  case "$answer" in
+    y|Y|yes|YES|Yes) REINSTALL=1 ;;
+    *) die "Installation cancelled; nothing was changed." ;;
+  esac
+}
+
+choose_reinstall
 choose_port
 
 # ---------------------------------------------------------------- privileges ---
@@ -160,6 +201,7 @@ choose_method() {
   # Detection uses the current user's Docker access, falling back to
   # non-interactive sudo (no password prompt). When Docker works, the
   # fastest fit is the prebuilt image; otherwise Node.js.
+  [ "$REINSTALL" -eq 0 ] || warn "Choose the same install method used previously; switching methods can leave another service running or change the data location."
   local recommended="node"
   if have docker && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
     recommended="prebuilt"
@@ -384,6 +426,7 @@ confirm_existing_container() {
   [ "$running" = "true" ] || return 0
   warn "A Sushi container is already running. Rebuilding or restarting it can terminate its active SSH terminals."
   [ "$ASSUME_YES" -eq 1 ] && return 0
+  [ "$REINSTALL" -eq 1 ] && return 0
   if [ -t 0 ]; then tty_input=/dev/stdin
   elif ( : </dev/tty ) 2>/dev/null; then tty_input=/dev/tty
   fi
@@ -575,14 +618,26 @@ case "$MODE" in
     if [ "$MODE" = "prebuilt" ]; then
       bold "Pulling the prebuilt image and starting Sushi + guacd…"
       if [ -f docker-compose.prebuilt.yml ]; then
-        run_compose -f docker-compose.prebuilt.yml up -d || die "docker compose failed"
+        if [ "$REINSTALL" -eq 1 ]; then
+          run_compose -f docker-compose.prebuilt.yml up -d --force-recreate || die "docker compose failed"
+        else
+          run_compose -f docker-compose.prebuilt.yml up -d || die "docker compose failed"
+        fi
       else
         warn "docker-compose.prebuilt.yml missing — falling back to a local build"
-        run_compose up -d --build || die "docker compose failed"
+        if [ "$REINSTALL" -eq 1 ]; then
+          run_compose up -d --build --force-recreate || die "docker compose failed"
+        else
+          run_compose up -d --build || die "docker compose failed"
+        fi
       fi
     else
       bold "Building and starting Sushi + Apache Guacamole (first build takes a few minutes)…"
-      run_compose up -d --build || die "docker compose failed"
+      if [ "$REINSTALL" -eq 1 ]; then
+        run_compose up -d --build --force-recreate || die "docker compose failed"
+      else
+        run_compose up -d --build || die "docker compose failed"
+      fi
     fi
     wait_for_http || die "Sushi did not become healthy. Check the Docker Compose logs before retrying."
     install_systemd_service
@@ -590,10 +645,29 @@ case "$MODE" in
     ;;
 
   node)
+    if [ "$REINSTALL" -eq 1 ]; then
+      # Do not kill a PID from a stale file: it may belong to another process.
+      # A managed or manually started server must be stopped by its operator.
+      for pid_file in "$INSTALL_DIR/sushi.pid" "$INSTALL_DIR/.sushi/sushi.pid"; do
+        if [ -f "$pid_file" ]; then
+          old_pid="$(cat "$pid_file")"
+          if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+            die "A process recorded in $pid_file is still running. Stop the existing Node.js Sushi service using its service manager, then rerun."
+          fi
+        fi
+      done
+      warn "Ensure any manually managed Sushi service is stopped before reinstalling Node.js."
+    fi
     ensure_node
+    if [ "$REINSTALL" -eq 1 ]; then
+      # Do not mistake another listener for the newly started server during health checks.
+      node -e 'const s=require("net").createServer(); s.once("error",()=>process.exit(1)); s.listen(Number(process.argv[1]),"0.0.0.0",()=>s.close());' "$PORT" || die "Port $PORT is already in use. Stop the existing service or choose a free port."
+    fi
     ensure_source
     cd "$INSTALL_DIR"
-    [ -d node_modules ] || { bold "Installing dependencies…"; npm ci --no-audit --no-fund || npm install --no-audit --no-fund; }
+    if [ "$REINSTALL" -eq 1 ] || [ ! -d node_modules ]; then
+      bold "Installing dependencies…"; npm ci --no-audit --no-fund || npm install --no-audit --no-fund || die "Dependency installation failed"
+    fi
     bold "Building…"
     NEXT_TELEMETRY_DISABLED=1 npm run build || die "Build failed"
     write_env

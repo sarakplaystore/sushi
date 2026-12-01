@@ -494,15 +494,20 @@ if [ "$1" = inspect ]; then exit 1; fi''')
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("docker sudo=1 PORT=6001 compose up -d --build", self.log.read_text())
 
-    def test_prebuilt_requires_v2_without_modifying_environment(self):
+    def test_prebuilt_falls_back_to_build_when_only_compose_v1(self):
         self.fake("docker-compose", 'exit 0')
         env_file = self.target / ".env"
         original = "PORT=3000\nSUSHI_AUTH_SECRET=keep\n"
         env_file.write_text(original)
+        # Non-interactive (no TTY): --prebuilt needs Compose v2 but only v1 is
+        # available, so the installer falls back to --build and completes.
         result = self.run_installer("--prebuilt", "--port", "5678", env={**self.env, "TEST_NO_V2": "1"})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--prebuilt requires Docker Compose v2", result.stderr)
-        self.assertEqual(env_file.read_text(), original)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("falling back to --build", result.stdout)
+        # The local build path was taken (no prebuilt pull), port saved in .env.
+        self.assertNotIn("docker-compose.prebuilt.yml pull", self.log.read_text())
+        self.assertEqual([x for x in env_file.read_text().splitlines() if x.startswith("PORT=")], ["PORT=5678"])
+        self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
 
     def test_auto_upgrade_requires_clean_main_checkout(self):
         env_file = self.target / ".env"

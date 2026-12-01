@@ -2,7 +2,7 @@
   "name": "sushi",
   "version": "1.0.0",
   "private": true,
-  "description": "Sushi \u2014 Self-hosted Web SSH, SFTP, and RDP Workspace",
+  "description": "Sushi — Self-hosted Web SSH, SFTP, and RDP Workspace",
   "engines": {
     "node": "22.x"
   },
@@ -41,7 +41,7 @@
     "test:gateway-guide": "tsx tests/gateway-guide.test.tsx",
     "test:gateway-token-ui": "tsx tests/gateway-token-ui.test.tsx",
     "test:gateway-provision": "tsx tests/gateway-provision.test.ts && tsx tests/gateway-runtime.test.ts",
-    "test:line-editor": "tsx tests/line-editor.test.ts",
+    "test:line-editor": "tsx tests/line-editor.test.ts && tsx tests/paste-render.test.ts",
     "test:sftp-elevation": "tsx tests/sftp-elevation.test.ts",
     "test:sftp-selection": "tsx tests/sftp-selection.test.ts"
   },
@@ -80,6 +80,7 @@
     "@types/sql.js": "^1.4.11",
     "@types/ssh2": "^1.15.6",
     "@types/ws": "^8.18.2",
+    "@xterm/headless": "^6.0.0",
     "jsdom": "^26.1.0",
     "jsqr": "^1.4.0",
     "postcss": "^8.5.6",

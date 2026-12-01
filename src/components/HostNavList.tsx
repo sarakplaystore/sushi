@@ -44,8 +44,8 @@ export interface HostNavListProps {
   onEdit: (entry: UnifiedHost) => void;
   /** Opens the "new connection" dialog (shown next to search). */
   onNewHost?: () => void;
-  /** Machine keys for SSH sessions currently open in workspace tabs. */
-  activeSshHostKeys?: ReadonlySet<string>;
+  /** Machine keys for sessions currently open in workspace tabs, keyed by protocol. */
+  activeHostKeysByProtocol?: Record<ProtocolType, ReadonlySet<string>>;
   /** Groups dragged hosts into a named folder in the vault. */
   onCreateFolder?: (entries: UnifiedHost[], folderName: string) => void;
   /** A dense variant for the drawer, a roomier one for a full screen. */
@@ -64,7 +64,7 @@ export function HostNavList({
   onOpen,
   onEdit,
   onNewHost,
-  activeSshHostKeys,
+  activeHostKeysByProtocol,
   onCreateFolder,
   variant = "drawer",
 }: HostNavListProps) {
@@ -192,7 +192,13 @@ export function HostNavList({
                   roomy={roomy}
                   onOpen={onOpen}
                   onEdit={onEdit}
-                  activeSsh={Boolean(activeSshHostKeys?.has(unifiedHostKey({ host: entry.host, username: entry.username })))}
+                  activeProtocols={new Set(
+                    (["ssh", "sftp", "rdp"] as const).filter((protocol) =>
+                      activeHostKeysByProtocol?.[protocol]?.has(
+                        unifiedHostKey({ host: entry.host, username: entry.username })
+                      )
+                    )
+                  )}
                   onCreateFolder={onCreateFolder}
                   allHosts={hosts}
                 />
@@ -210,7 +216,7 @@ function HostRow({
   roomy,
   onOpen,
   onEdit,
-  activeSsh,
+  activeProtocols,
   onCreateFolder,
   allHosts,
 }: {
@@ -218,7 +224,7 @@ function HostRow({
   roomy: boolean;
   onOpen: HostNavListProps["onOpen"];
   onEdit: HostNavListProps["onEdit"];
-  activeSsh: boolean;
+  activeProtocols: Set<ProtocolType>;
   onCreateFolder?: HostNavListProps["onCreateFolder"];
   allHosts: UnifiedHost[];
 }) {
@@ -278,22 +284,23 @@ function HostRow({
             </span>
             {/* One badge per way in, so a merged host is obvious */}
             <span className="flex shrink-0 items-center gap-0.5">
-              {protocols.map((protocol) => (
-                <span
-                  key={protocol}
-                  className={`inline-flex items-center gap-0.5 rounded px-1 text-[9px] font-semibold uppercase ${
-                    protocol === "ssh" && activeSsh
-                      ? "bg-emerald-500/20 text-emerald-300"
-                      : "bg-white/8 text-slate-400"
-                  }`}
-                  title={protocol === "ssh" && activeSsh
-                    ? "SSH session open"
-                    : `${protocol.toUpperCase()} · ${entry.ports[protocol] ?? (protocol === "rdp" ? 3389 : 22)}`}
-                >
-                  {protocol === "ssh" && activeSsh && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-400" />}
-                  {protocol}
-                </span>
-              ))}
+              {protocols.map((protocol) => {
+                const isActive = activeProtocols.has(protocol);
+                return (
+                  <span
+                    key={protocol}
+                    className={`inline-flex items-center gap-0.5 rounded px-1 text-[9px] font-semibold uppercase ${
+                      isActive
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-white/8 text-slate-400"
+                    }`}
+                    title={`${protocol.toUpperCase()} · ${isActive ? "active session · " : ""}${entry.ports[protocol] ?? (protocol === "rdp" ? 3389 : 22)}`}
+                  >
+                    {isActive && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-400" />}
+                    {protocol}
+                  </span>
+                );
+              })}
             </span>
           </div>
           <div className="font-mono-code truncate text-[10px] text-slate-500">

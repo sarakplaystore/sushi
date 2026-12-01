@@ -231,41 +231,67 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         self.assertNotIn("Domain for HTTPS", output)
         self.assertIn("http://<your-vps-ip>:8093", output)
 
-    def test_existing_port_default_and_credentials_survive_reruns(self):
+    def test_auto_upgrade_on_rerun_keeps_saved_port_and_credentials(self):
         env = self.target / ".env"
         env.write_text('SUSHI_AUTH_SECRET=keep-this-secret\nPORT=1234\nexport PORT="8080" # current\nOTHER=value\n')
-        code, output = self.run_piped_tty(["y", "", "", ""])
-        self.assertEqual(code, 0, output)
-        self.assertIn("Web UI port [8080]", output)
-        self.assertIn("Install method [prebuilt]", output)
+        (self.target / "docker-compose.prebuilt.yml").write_text((ROOT / "docker-compose.prebuilt.yml").read_text())
+        (self.target / ".git").mkdir()
+        self.fake("git", '''printf "git %s\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo main ;;
+  *status*) ;;
+  *pull*) ;;
+esac''')
+        # Re-running without flags auto-upgrades: no prompts, keeps saved port (last PORT = 8080),
+        # secret and other values. Only an explicit --port overrides.
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("Web UI port", result.stdout)
+        self.assertNotIn("Install method", result.stdout)
+        self.assertNotIn("Domain for HTTPS", result.stdout)
+        self.assertIn("Sushi is up!", result.stdout)
+        self.assertEqual([x for x in env.read_text().splitlines() if x.startswith("PORT=")], ["PORT=8080"])
         self.assertIn("SUSHI_AUTH_SECRET=keep-this-secret", env.read_text())
         self.assertIn("OTHER=value", env.read_text())
-        self.assertEqual([x for x in env.read_text().splitlines() if x.startswith("PORT=")], ["PORT=8080"])
+        self.assertIn("docker PORT=8080 compose -f docker-compose.prebuilt.yml pull", self.log.read_text())
+        self.assertIn("docker PORT=8080 compose -f docker-compose.prebuilt.yml up -d --force-recreate", self.log.read_text())
+
+        # An explicit --port overrides the saved port on a later upgrade.
         result = self.run_installer("--port", "9090", "--prebuilt")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("PORT=9090", env.read_text())
+        self.assertEqual([x for x in env.read_text().splitlines() if x.startswith("PORT=")], ["PORT=9090"])
         self.assertIn("SUSHI_AUTH_SECRET=keep-this-secret", env.read_text())
         self.assertIn("PORT=9090 compose -f docker-compose.prebuilt.yml up -d", self.log.read_text())
         self.assertIn("-f docker-compose.prebuilt.yml up -d", self.unit.read_text())
         self.assertIn("docker compose -f docker-compose.prebuilt.yml down", result.stdout)
 
-    def test_reinstall_decline_and_port_change_preserve_data(self):
+    def test_auto_upgrade_on_rerun_keeps_port_secret_and_data(self):
         env_file = self.target / ".env"
         original = "PORT=8080\nSUSHI_AUTH_SECRET=keep\n"
         env_file.write_text(original)
         (self.target / "data").mkdir()
         (self.target / "data" / "vault").write_text("keep vault")
-        code, output = self.run_piped_tty(["n"])
-        self.assertNotEqual(code, 0, output)
-        self.assertIn("Sushi is already installed", output)
-        self.assertEqual(env_file.read_text(), original)
-        code, output = self.run_piped_tty(["y", "9090", "1", ""])
+        (self.target / "docker-compose.prebuilt.yml").write_text((ROOT / "docker-compose.prebuilt.yml").read_text())
+        (self.target / ".git").mkdir()
+        self.fake("git", '''printf "git %s\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo main ;;
+  *status*) ;;
+  *pull*) ;;
+esac''')
+        # Re-running without flags auto-upgrades: no prompts, keeps port/secret/data.
+        code, output = self.run_piped_tty([], "--port", "9090")
         self.assertEqual(code, 0, output)
-        self.assertIn("Enter to keep, or type a new port", output)
+        self.assertNotIn("Reinstall Sushi while preserving data", output)
+        self.assertNotIn("Web UI port", output)
+        self.assertNotIn("Install method", output)
+        self.assertIn("Sushi is up!", output)
         self.assertIn("PORT=9090", env_file.read_text())
         self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
         self.assertEqual((self.target / "data" / "vault").read_text(), "keep vault")
-        self.assertIn("compose -f docker-compose.prebuilt.yml up -d --force-recreate", self.log.read_text())
+        self.assertIn("git pull --ff-only", self.log.read_text())
+        self.assertIn("docker PORT=9090 compose -f docker-compose.prebuilt.yml pull", self.log.read_text())
+        self.assertIn("docker PORT=9090 compose -f docker-compose.prebuilt.yml up -d --force-recreate", self.log.read_text())
         self.assertNotIn("down -v", self.log.read_text())
 
     def test_reinstall_flag_requires_explicit_confirmation(self):
@@ -362,23 +388,35 @@ esac''')
         self.assertEqual((external / "keep").read_text(), "safe")
 
     def test_no_tty_defaults_and_flags_and_invalid_ports(self):
+        # Fresh install, no terminal: uses default port 3000.
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("No interactive terminal; using web UI port 3000", result.stdout)
+
+        # Re-running auto-upgrades using the saved port (3000): no prompts.
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("using web UI port 3000", result.stdout)
+        self.assertNotIn("Web UI port", result.stdout)
+        self.assertNotIn("Install method", result.stdout)
+        self.assertNotIn("Domain for HTTPS", result.stdout)
+        self.assertEqual([x for x in (self.target / ".env").read_text().splitlines() if x.startswith("PORT=")], ["PORT=3000"])
+
+        # Invalid ports are rejected.
         for value in ("0", "65536", "x", "", "-1"):
             result = self.run_installer("--port", value)
             self.assertNotEqual(result.returncode, 0, value)
             self.assertIn("Invalid web UI port", result.stderr)
+
+        # An explicit --port overrides the saved port.
         env = dict(self.env, PORT="01234")
         result = self.run_installer("--port", "4567", env=env)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("PORT=4567", (self.target / ".env").read_text())
+        self.assertEqual([x for x in (self.target / ".env").read_text().splitlines() if x.startswith("PORT=")], ["PORT=4567"])
+
+        # An explicit PORT env var also overrides the saved port on upgrade.
         result = self.run_installer(env=env)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("PORT=1234", (self.target / ".env").read_text())
+        self.assertEqual([x for x in (self.target / ".env").read_text().splitlines() if x.startswith("PORT=")], ["PORT=1234"])
 
     def test_existing_bad_port_and_symlink_are_not_overwritten(self):
         env = self.target / ".env"
@@ -403,26 +441,24 @@ esac''')
         self.assertIn("systemd is unavailable", result.stdout)
         self.assertIn("Sushi is up!", result.stdout)
 
-    def test_running_session_requires_confirmation_before_changes(self):
+    def test_auto_upgrade_on_running_container(self):
         env_file = self.target / ".env"
         original = "PORT=3000\nSUSHI_AUTH_SECRET=keep\n"
         env_file.write_text(original)
         self.env["TEST_RUNNING"] = "1"
+        # Re-running on a running container auto-upgrades: stops the existing
+        # service and force-recreates, with no confirmation prompt.
         result = self.run_installer("--port", "8787", "--build")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("No terminal for confirmation", result.stderr)
-        self.assertEqual(env_file.read_text(), original)
-        self.assertNotIn("compose up", self.log.read_text())
-        code, output = self.run_piped_tty(["y", "prebuilt", ""], "--port", "8787")
-        self.assertEqual(code, 0, output)
-        self.assertIn("--force-recreate", self.log.read_text())
-        env_file.write_text(original)
-        code, output = self.run_piped_tty(["y", "prebuilt", ""], "--port", "8787")
-        self.assertEqual(code, 0, output)
-        self.assertIn("PORT=8787", env_file.read_text())
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("No terminal for confirmation", result.stderr)
+        self.assertEqual([x for x in env_file.read_text().splitlines() if x.startswith("PORT=")], ["PORT=8787"])
+        self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+        self.assertIn("docker PORT=8787 compose up -d --build --force-recreate", self.log.read_text())
+
+        # A later upgrade can change the port.
         result = self.run_installer("--port", "8788", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("PORT=8788", env_file.read_text())
+        self.assertEqual([x for x in env_file.read_text().splitlines() if x.startswith("PORT=")], ["PORT=8788"])
         self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
 
     def test_daemon_or_compose_failure_does_not_modify_environment(self):
@@ -468,21 +504,25 @@ if [ "$1" = inspect ]; then exit 1; fi''')
         self.assertIn("--prebuilt requires Docker Compose v2", result.stderr)
         self.assertEqual(env_file.read_text(), original)
 
-    def test_dirty_or_non_main_checkout_is_not_pulled(self):
+    def test_auto_upgrade_requires_clean_main_checkout(self):
+        env_file = self.target / ".env"
+        env_file.write_text("PORT=5050\nSUSHI_AUTH_SECRET=keep\n")
         (self.target / ".git").mkdir()
         self.fake("git", '''printf "git %s\\n" "$*" >> "$TEST_LOG"
 case "$*" in
   *branch*) echo "${TEST_BRANCH:-main}" ;;
   *status*) printf '%s' "${TEST_CHANGES:-}" ;;
 esac''')
+        # Auto-upgrade refuses a checkout that is not on clean main.
         result = self.run_installer("--port", "5050", env={**self.env, "TEST_BRANCH": "custom"})
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("not a clean main branch", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not main", result.stderr)
         self.assertNotIn("git pull", self.log.read_text())
         result = self.run_installer("--port", "5050", env={**self.env, "TEST_CHANGES": " M file"})
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("not a clean main branch", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("uncommitted changes", result.stderr)
         self.assertNotIn("git pull", self.log.read_text())
+        # A clean main checkout is pulled and upgraded.
         result = self.run_installer("--port", "5050")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("git pull --ff-only", self.log.read_text())

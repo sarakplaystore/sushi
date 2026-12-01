@@ -544,7 +544,26 @@ install_docker() {
   else die "Docker Compose is missing. Install the Docker Compose plugin, then rerun."
   fi
   if [ "$MODE" = prebuilt ] && [ "$COMPOSE_KIND" = v1 ]; then
-    die "--prebuilt requires Docker Compose v2; install the Compose plugin or omit --prebuilt to build locally."
+    # --prebuilt needs Compose v2, but only Compose v1 is available. Offer to
+    # fall back to building from source instead of dying outright, so the user
+    # can recover and select another method without starting over.
+    warn "--prebuilt needs Docker Compose v2, but only Compose v1 is available."
+    local tty_input="" answer=""
+    if [ -t 0 ]; then tty_input=/dev/stdin
+    elif ( : </dev/tty ) 2>/dev/null; then tty_input=/dev/tty
+    fi
+    if [ -n "$tty_input" ]; then
+      printf 'Fall back to building from source (--build) instead? [y/N]: ' >&2
+      IFS= read -r answer <"$tty_input" || die "Cancelled."
+      case "$answer" in
+        y|Y|yes|YES|Yes) MODE="build" ;;
+        *) die "--prebuilt requires Docker Compose v2; install the Compose plugin or rerun with --build." ;;
+      esac
+    else
+      # Non-interactive (piped/CI): fall back to build so the install still works.
+      MODE="build"
+      warn "No terminal; falling back to --build (local build) instead of --prebuilt."
+    fi
   fi
   ok "Docker daemon and Compose are available"
 }

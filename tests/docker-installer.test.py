@@ -86,7 +86,7 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         return subprocess.run(["bash", str(SCRIPT), "--dir", str(self.target), *args],
                               env=env or self.env, text=True, capture_output=True, timeout=20)
 
-    PROMPT_PATTERNS = (b"Web UI port [", b"Install method [",
+    PROMPT_PATTERNS = (b"Reinstall Sushi while preserving data? [y/N]:", b"Web UI port [", b"Install method [",
                        b"Domain for HTTPS (optional, Enter to skip):",
                        b"Continue and potentially restart it? [y/N]:")
 
@@ -228,7 +228,7 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
     def test_existing_port_default_and_credentials_survive_reruns(self):
         env = self.target / ".env"
         env.write_text('SUSHI_AUTH_SECRET=keep-this-secret\nPORT=1234\nexport PORT="8080" # current\nOTHER=value\n')
-        code, output = self.run_piped_tty(["", "", ""])
+        code, output = self.run_piped_tty(["y", "", "", ""])
         self.assertEqual(code, 0, output)
         self.assertIn("Web UI port [8080]", output)
         self.assertIn("Install method [prebuilt]", output)
@@ -242,6 +242,46 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         self.assertIn("PORT=9090 compose -f docker-compose.prebuilt.yml up -d", self.log.read_text())
         self.assertIn("-f docker-compose.prebuilt.yml up -d", self.unit.read_text())
         self.assertIn("docker compose -f docker-compose.prebuilt.yml down", result.stdout)
+
+    def test_reinstall_decline_and_port_change_preserve_data(self):
+        env_file = self.target / ".env"
+        original = "PORT=8080\nSUSHI_AUTH_SECRET=keep\n"
+        env_file.write_text(original)
+        (self.target / "data").mkdir()
+        (self.target / "data" / "vault").write_text("keep vault")
+        code, output = self.run_piped_tty(["n"])
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("Sushi is already installed", output)
+        self.assertEqual(env_file.read_text(), original)
+        code, output = self.run_piped_tty(["y", "9090", "1", ""])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Enter to keep, or type a new port", output)
+        self.assertIn("PORT=9090", env_file.read_text())
+        self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+        self.assertEqual((self.target / "data" / "vault").read_text(), "keep vault")
+        self.assertIn("compose -f docker-compose.prebuilt.yml up -d --force-recreate", self.log.read_text())
+        self.assertNotIn("down -v", self.log.read_text())
+
+    def test_reinstall_flag_requires_explicit_confirmation(self):
+        env_file = self.target / ".env"
+        env_file.write_text("PORT=8080\nSUSHI_AUTH_SECRET=keep\n")
+        result = self.run_installer("--reinstall", "--build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires --yes", result.stderr)
+        result = self.run_installer("--reinstall", "--yes", "--build", "--port", "9090")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("compose up -d --build --force-recreate", self.log.read_text())
+        self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+
+    def test_node_reinstall_refuses_live_recorded_pid(self):
+        env_file = self.target / ".env"
+        original = "PORT=8080\nSUSHI_AUTH_SECRET=keep\n"
+        env_file.write_text(original)
+        (self.target / "sushi.pid").write_text(str(os.getpid()))
+        result = self.run_installer("--reinstall", "--yes", "--node", "--port", "9090")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still running", result.stderr)
+        self.assertEqual(env_file.read_text(), original)
 
     def test_no_tty_defaults_and_flags_and_invalid_ports(self):
         result = self.run_installer()
@@ -295,11 +335,11 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         self.assertIn("No terminal for confirmation", result.stderr)
         self.assertEqual(env_file.read_text(), original)
         self.assertNotIn("compose up", self.log.read_text())
-        code, output = self.run_piped_tty(["prebuilt", "", "n"], "--port", "8787")
-        self.assertNotEqual(code, 0, output)
-        self.assertIn("running container was not changed", output)
-        self.assertEqual(env_file.read_text(), original)
-        code, output = self.run_piped_tty(["prebuilt", "", "y"], "--port", "8787")
+        code, output = self.run_piped_tty(["y", "prebuilt", ""], "--port", "8787")
+        self.assertEqual(code, 0, output)
+        self.assertIn("--force-recreate", self.log.read_text())
+        env_file.write_text(original)
+        code, output = self.run_piped_tty(["y", "prebuilt", ""], "--port", "8787")
         self.assertEqual(code, 0, output)
         self.assertIn("PORT=8787", env_file.read_text())
         result = self.run_installer("--port", "8788", "--yes")

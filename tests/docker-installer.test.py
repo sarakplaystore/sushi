@@ -86,7 +86,7 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         return subprocess.run(["bash", str(SCRIPT), "--dir", str(self.target), *args],
                               env=env or self.env, text=True, capture_output=True, timeout=20)
 
-    PROMPT_PATTERNS = (b"Reinstall Sushi while preserving data? [y/N]:", b"Web UI port [", b"Install method [",
+    PROMPT_PATTERNS = (b"Uninstall Sushi while preserving data? [y/N]:", b"Reinstall Sushi while preserving data? [y/N]:", b"Web UI port [", b"Install method [",
                        b"Domain for HTTPS (optional, Enter to skip):",
                        b"Continue and potentially restart it? [y/N]:")
 
@@ -282,6 +282,78 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("still running", result.stderr)
         self.assertEqual(env_file.read_text(), original)
+
+    def configure_uninstall_docker(self, mismatch=False):
+        self.fake("docker", '''printf "docker %s\\n" "$*" >> "$TEST_LOG"
+case "$1" in
+  info) exit 0 ;;
+  inspect)
+    case "$4" in
+      sushi) echo sushi-id ;;
+      sushi-guacd) echo guacd-id ;;
+      sushi-id|guacd-id)
+        case "$3" in
+          *working_dir*) echo "${TEST_OWNER_DIR}" ;;
+          *service*) [ "$4" = sushi-id ] && echo sushi || echo guacd ;;
+          *project*) echo sushi ;;
+        esac ;;
+    esac ;;
+esac''')
+        self.env["TEST_OWNER_DIR"] = str(self.root if mismatch else self.target)
+
+    def test_uninstall_docker_preserves_data_and_requires_confirmation(self):
+        env_file = self.target / ".env"
+        env_file.write_text("PORT=8080\nSUSHI_AUTH_SECRET=keep\n")
+        (self.target / "data").mkdir()
+        (self.target / "data" / "vault").write_text("important")
+        self.configure_uninstall_docker()
+        result = self.run_installer("--uninstall", "--prebuilt")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No terminal for confirmation", result.stderr)
+        code, output = self.run_piped_tty(["n"], "--uninstall", "--prebuilt")
+        self.assertNotEqual(code, 0, output)
+        code, output = self.run_piped_tty(["y"], "--uninstall", "--prebuilt")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Removed the verified Sushi containers", output)
+        self.assertIn("docker rm -f sushi-id guacd-id", self.log.read_text())
+        self.assertNotIn("down -v", self.log.read_text())
+        self.assertEqual((self.target / "data" / "vault").read_text(), "important")
+        self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+
+    def test_uninstall_rejects_other_compose_project(self):
+        (self.target / ".env").write_text("PORT=8080\n")
+        self.configure_uninstall_docker(mismatch=True)
+        result = self.run_installer("--uninstall", "--yes", "--build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not owned by this Compose installation", result.stderr)
+        self.assertNotIn("docker rm", self.log.read_text())
+
+    def test_uninstall_node_requires_stopped_process_and_keeps_data(self):
+        (self.target / ".env").write_text("PORT=8080\n")
+        (self.target / "sushi.pid").write_text(str(os.getpid()))
+        (self.target / ".next").mkdir()
+        (self.target / "node_modules").mkdir()
+        result = self.run_installer("--uninstall", "--yes", "--node")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.target / ".next").exists())
+        (self.target / "sushi.pid").unlink()
+        result = self.run_installer("--uninstall", "--yes", "--node")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertFalse((self.target / ".next").exists())
+        self.assertFalse((self.target / "node_modules").exists())
+        self.assertTrue((self.target / ".env").exists())
+        self.assertTrue((self.target / "package.json").exists())
+
+    def test_node_uninstall_refuses_symlinked_artifacts(self):
+        (self.target / ".env").write_text("PORT=8080\n")
+        external = self.root / "external"
+        external.mkdir()
+        (external / "keep").write_text("safe")
+        (self.target / "node_modules").symlink_to(external)
+        result = self.run_installer("--uninstall", "--yes", "--node")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlinked", result.stderr)
+        self.assertEqual((external / "keep").read_text(), "safe")
 
     def test_no_tty_defaults_and_flags_and_invalid_ports(self):
         result = self.run_installer()

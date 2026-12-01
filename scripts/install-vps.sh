@@ -43,6 +43,7 @@ INSTALL_DIR="${SUSHI_DIR:-$PWD/sushi}"
 WAIT_SECONDS=180
 ASSUME_YES=0
 REINSTALL=0
+UNINSTALL=0
 COMPOSE_KIND=""
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -60,6 +61,7 @@ Usage: bash install-vps.sh [options]
   --dir PATH        Install directory (default ./sushi)
   --yes             Allow restarting an existing running Sushi container
   --reinstall       Recreate the existing installation, preserving data and configuration
+  --uninstall       Remove Docker services or Node build artifacts, keeping data
   --build           Build the image from source with Docker Compose
   --prebuilt        Pull the published image instead of building (fastest)
   --node            Install with Node.js instead of Docker
@@ -83,6 +85,7 @@ while [ $# -gt 0 ]; do
     --timeout) [ $# -ge 2 ] || die "--timeout requires a value"; WAIT_SECONDS="$2"; shift 2 ;;
     --yes) ASSUME_YES=1; shift ;;
     --reinstall) REINSTALL=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1 (try --help)" ;;
   esac
@@ -93,6 +96,88 @@ WAIT_SECONDS="$((10#$WAIT_SECONDS))"
 
 # Keep later cd/Compose/systemd paths stable for relative --dir values.
 case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;; esac
+
+# Uninstall is deliberately separate from installation: do not prompt for a
+# port, download software, update .env, or delete volumes and user data.
+if [ "$UNINSTALL" -eq 1 ]; then
+  [ "$REINSTALL" -eq 0 ] || die "--uninstall and --reinstall cannot be combined."
+  [ -n "$FORCED_METHOD" ] || die "Choose the installed method with --prebuilt, --build, or --node."
+  [ -f "$INSTALL_DIR/package.json" ] && [ -f "$INSTALL_DIR/.env" ] || die "No existing Sushi installation found at $INSTALL_DIR."
+  [ ! -L "$INSTALL_DIR" ] || die "Refusing to uninstall through a symlinked installation directory."
+  grep -Eq '"name"[[:space:]]*:[[:space:]]*"sushi"' "$INSTALL_DIR/package.json" || die "This directory is not a Sushi checkout."
+  INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+  warn "Uninstalling Sushi at $INSTALL_DIR disconnects active sessions. The checkout, .env, vault, data, Docker volumes and external storage are kept."
+  if [ "$ASSUME_YES" -ne 1 ]; then
+    tty_input=""
+    if [ -t 0 ]; then tty_input=/dev/stdin
+    elif ( : </dev/tty ) 2>/dev/null; then tty_input=/dev/tty
+    fi
+    [ -n "$tty_input" ] || die "No terminal for confirmation; use --uninstall --yes to confirm."
+    printf 'Uninstall Sushi while preserving data? [y/N]: ' >&2
+    IFS= read -r answer <"$tty_input" || die "Uninstall cancelled; nothing was changed."
+    case "$answer" in y|Y|yes|YES|Yes) ;; *) die "Uninstall cancelled; nothing was changed." ;; esac
+  fi
+  if [ "$FORCED_METHOD" = node ]; then
+    for pid_file in "$INSTALL_DIR/sushi.pid" "$INSTALL_DIR/.sushi/sushi.pid"; do
+      if [ -f "$pid_file" ]; then
+        old_pid="$(cat "$pid_file")"
+        if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+          die "A process recorded in $pid_file is still running. Stop your Node.js Sushi service using its service manager before uninstalling."
+        fi
+      fi
+    done
+    warn "Stop any manually managed Node.js Sushi service before continuing; untracked processes cannot be identified safely."
+    for artifact in .next node_modules; do
+      [ ! -L "$INSTALL_DIR/$artifact" ] || die "Refusing to remove symlinked $INSTALL_DIR/$artifact."
+    done
+    rm -rf -- "$INSTALL_DIR/.next" "$INSTALL_DIR/node_modules"
+    ok "Removed Node.js build and dependencies. Source and data remain at $INSTALL_DIR."
+  else
+    have docker || die "Docker is required to uninstall the Docker installation."
+    SUDO=""
+    if [ "$(id -u)" -ne 0 ] && ! docker info >/dev/null 2>&1; then
+      have sudo || die "Docker is not accessible; run with sufficient privileges."
+      SUDO=sudo
+    fi
+    $SUDO docker info >/dev/null 2>&1 || die "Cannot access the Docker daemon; no containers were removed."
+    # Inspect both before removing either: do not touch another deployment's
+    # fixed-name containers or unlabelled docker-run containers.
+    ids=()
+    project=""
+    for service in sushi guacd; do
+      name="$service"; [ "$service" = guacd ] && name=sushi-guacd
+      id="$($SUDO docker inspect --format '{{.Id}}' "$name" 2>/dev/null || true)"
+      [ -n "$id" ] || continue
+      dir="$($SUDO docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$id")"
+      label="$($SUDO docker inspect --format '{{ index .Config.Labels "com.docker.compose.service" }}' "$id")"
+      container_project="$($SUDO docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$id")"
+      [ -d "$dir" ] && [ "$(cd "$dir" && pwd -P)" = "$INSTALL_DIR" ] && [ "$label" = "$service" ] && [ -n "$container_project" ] && [ "$container_project" != '<no value>' ] || die "Container $name is not owned by this Compose installation; no containers were removed."
+      [ -z "$project" ] || [ "$project" = "$container_project" ] || die "Sushi containers belong to different Compose projects; no containers were removed."
+      project="$container_project"
+      ids+=("$id")
+    done
+    # Disable only the unit generated by this installer for this exact directory.
+    # Never stop it here: its ExecStop may take down other Compose services.
+    if have systemctl; then
+      unit_dir="$($SUDO systemctl show sushi.service --property=WorkingDirectory --value 2>/dev/null || true)"
+      unit_file="$($SUDO systemctl show sushi.service --property=FragmentPath --value 2>/dev/null || true)"
+      if [ "$unit_dir" = "$INSTALL_DIR" ] && [ "$unit_file" = /etc/systemd/system/sushi.service ] && [ -f "$unit_file" ] && grep -Fq 'Description=Sushi (SSH/SFTP/RDP web workspace)' "$unit_file"; then
+        $SUDO systemctl disable sushi.service || die "Could not disable the Sushi service; no containers were removed."
+        warn "The disabled systemd unit remains installed; review and remove it manually if no longer needed."
+      else
+        warn "No matching installer-managed systemd unit found; review any custom service separately."
+      fi
+    fi
+    if [ "${#ids[@]}" -gt 0 ]; then
+      $SUDO docker rm -f "${ids[@]}" || die "Could not remove all Sushi containers."
+      ok "Removed the verified Sushi containers. Docker volumes and images were preserved."
+    else
+      warn "No Sushi Compose containers found for this installation."
+    fi
+  fi
+  echo "Configuration and saved data remain at $INSTALL_DIR and in any configured external storage. Caddy and firewall rules were not changed."
+  exit 0
+fi
 
 # Read the existing simple PORT assignment without executing the .env file.
 # Refuse unusual expressions instead of silently choosing a different port.
@@ -165,6 +250,7 @@ choose_reinstall() {
     return 0
   fi
   echo "Sushi is already installed at $INSTALL_DIR."
+  echo "To uninstall while preserving data, rerun with --uninstall --dir and the original method (--prebuilt, --build, or --node)."
   if [ "$REINSTALL" -eq 1 ]; then
     [ "$ASSUME_YES" -eq 1 ] || die "--reinstall requires --yes: recreation disconnects active sessions."
     warn "Reinstalling application services; .env, vault and data volumes will be preserved."

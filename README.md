@@ -28,6 +28,20 @@ can open it right away. If Docker is missing, it runs the official Docker
 installation script with administrator privileges. Create an admin account and
 use HTTPS before exposing Sushi publicly.
 
+### Uninstall from a VPS
+
+For an installation made with the default prebuilt Docker method, run the
+following from an independent SSH session (replace `~/sushi` with your actual
+installation directory):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --uninstall --dir ~/sushi --prebuilt
+```
+
+Confirm when prompted. Active sessions disconnect, but the vault, configuration,
+and Docker volumes are **kept**. For source-built Docker or Node.js installs,
+choose the matching command and read the precautions in the [uninstall guide](#uninstall-methods-and-precautions).
+
 [Installation details, options and upgrade precautions →](#quick-start)
 
 ---
@@ -495,13 +509,21 @@ change the port, update your firewall and any existing reverse proxy. For an
 unattended reinstall, use `--reinstall --yes` with `--dir`, the original method
 and optionally `--port`; `--yes` alone does not select reinstall.
 
-### Uninstall from a VPS
+### Uninstall methods and precautions
 
-Run the installer with `--uninstall`, the **original installation directory** and
-method (`--prebuilt`, `--build`, or `--node`). For example:
+Run the appropriate command from an independent SSH session on the VPS. Replace
+`~/sushi` with the **original installation directory**, and use the method that
+was originally installed. Stop a Node.js service before running its command.
 
 ```bash
+# Docker Compose using the prebuilt image
 curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --uninstall --dir ~/sushi --prebuilt
+
+# Docker Compose built from source
+curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --uninstall --dir ~/sushi --build
+
+# Node.js (stop the Sushi service first)
+curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --uninstall --dir ~/sushi --node
 ```
 
 Confirm the prompt; for unattended operation add `--yes`. This disconnects active

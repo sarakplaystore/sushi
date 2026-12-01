@@ -286,34 +286,24 @@ choose_upgrade() {
 # An existing installation is recognized by its configuration and source checkout.
 # Never remove the checkout, .env or volumes: they can contain irreplaceable data.
 choose_reinstall() {
-  # An upgrade is an explicit decision to recreate the services: no prompt.
+  # --upgrade takes precedence: automatic upgrade, no prompt.
   [ "$UPGRADE" -eq 1 ] && return 0
   local tty_input="" answer=""
   if [ ! -f "$INSTALL_DIR/package.json" ] || [ ! -f "$INSTALL_DIR/.env" ]; then
     [ "$REINSTALL" -eq 0 ] || die "No existing Sushi installation found at $INSTALL_DIR."
     return 0
   fi
-  echo "Sushi is already installed at $INSTALL_DIR."
-  echo "To uninstall while preserving data, rerun with --uninstall --dir and the original method (--prebuilt, --build, or --node)."
+  # Existing installation detected.
   if [ "$REINSTALL" -eq 1 ]; then
     [ "$ASSUME_YES" -eq 1 ] || die "--reinstall requires --yes: recreation disconnects active sessions."
     warn "Reinstalling application services; .env, vault and data volumes will be preserved."
     return 0
   fi
-  # Existing automation keeps the previous safe rerun behavior. Reinstall must
-  # be explicitly requested, and --yes alone is not consent to reinstall.
-  [ "$ASSUME_YES" -eq 0 ] || return 0
-  if [ -t 0 ]; then tty_input=/dev/stdin
-  elif ( : </dev/tty ) 2>/dev/null; then tty_input=/dev/tty
-  fi
-  [ -n "$tty_input" ] || return 0
-  warn "Reinstalling replaces application services and disconnects SSH sessions. Configuration, vault and data are kept. Back them up first."
-  printf 'Reinstall Sushi while preserving data? [y/N]: ' >&2
-  IFS= read -r answer <"$tty_input" || die "Installation cancelled; nothing was changed."
-  case "$answer" in
-    y|Y|yes|YES|Yes) REINSTALL=1 ;;
-    *) die "Installation cancelled; nothing was changed." ;;
-  esac
+  # Automatically stop the running Sushi and upgrade in place, keeping port,
+  # .env, vault and data — no port, method or domain prompts. Use --reinstall
+  # for the interactive reinstall flow.
+  UPGRADE=1
+  return 0
 }
 
 # ---------------------------------------------------------------- privileges ---

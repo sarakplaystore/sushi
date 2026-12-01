@@ -501,6 +501,91 @@ esac''')
         self.assertIn("did not become healthy", result.stderr)
         self.assertNotIn("Sushi is up!", result.stdout)
 
+    def test_upgrade_pulls_latest_image_and_restarts_without_prompts(self):
+        env_file = self.target / ".env"
+        env_file.write_text("PORT=3000\nSUSHI_AUTH_SECRET=keep-this-secret\n")
+        (self.target / "docker-compose.prebuilt.yml").write_text((ROOT / "docker-compose.prebuilt.yml").read_text())
+        (self.target / ".git").mkdir()
+        (self.target / "package.json").write_text('{"name": "sushi"}\n')
+        self.fake("git", '''printf "git %s\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo main ;;
+  *status*) ;;
+  *pull*) ;;
+esac''')
+        result = self.run_installer("--upgrade", "--port", "4321",
+                                    env={**self.env, "TEST_CURL_IP": "203.0.113.7"})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        # No interactive prompts in an unattended upgrade.
+        self.assertNotIn("Web UI port", result.stdout)
+        self.assertNotIn("Install method", result.stdout)
+        self.assertNotIn("Domain for HTTPS", result.stdout)
+        # Latest image is pulled before recreating the services.
+        self.assertIn("git pull --ff-only", self.log.read_text())
+        self.assertIn("docker PORT=4321 compose -f docker-compose.prebuilt.yml pull", self.log.read_text())
+        self.assertIn("docker PORT=4321 compose -f docker-compose.prebuilt.yml up -d --force-recreate", self.log.read_text())
+        self.assertIn("127.0.0.1:4321/api/system/capabilities", self.log.read_text())
+        self.assertIn("http://203.0.113.7:4321", result.stdout)
+        self.assertIn("Sushi is up!", result.stdout)
+        # Credentials survive, only PORT changes.
+        self.assertEqual([x for x in env_file.read_text().splitlines() if x.startswith("PORT=")], ["PORT=4321"])
+        self.assertIn("SUSHI_AUTH_SECRET=keep-this-secret", env_file.read_text())
+        self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+
+    def test_upgrade_build_from_source(self):
+        env_file = self.target / ".env"
+        env_file.write_text("PORT=3000\nSUSHI_AUTH_SECRET=keep\n")
+        (self.target / "docker-compose.yml").write_text((ROOT / "docker-compose.yml").read_text())
+        (self.target / ".git").mkdir()
+        (self.target / "package.json").write_text('{"name": "sushi"}\n')
+        self.fake("git", '''printf "git %s\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo main ;;
+  *status*) ;;
+  *pull*) ;;
+esac''')
+        result = self.run_installer("--upgrade", "--build", "--port", "4322")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("git pull --ff-only", self.log.read_text())
+        self.assertIn("docker PORT=4322 compose up -d --build --force-recreate", self.log.read_text())
+        self.assertIn("PORT=4322", env_file.read_text())
+        self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+
+    def test_upgrade_node_installs_dependencies_and_restarts(self):
+        env_file = self.target / ".env"
+        env_file.write_text("PORT=3000\nSUSHI_AUTH_SECRET=keep\n")
+        (self.target / "package.json").write_text('{"name": "sushi"}\n')
+        (self.target / "sushi.pid").write_text("999999\n")
+        (self.target / ".git").mkdir()
+        self.fake("git", '''printf "git %s\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo main ;;
+  *status*) ;;
+  *pull*) ;;
+esac''')
+        self.fake("npm", 'printf "npm %s\n" "$*" >> "$TEST_LOG"\nexit 0\n')
+        result = self.run_installer("--upgrade", "--node", "--port", "4323")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("git pull --ff-only", self.log.read_text())
+        self.assertIn("npm ci", self.log.read_text())
+        self.assertIn("npm run build", self.log.read_text())
+        self.assertIn("npm start", self.log.read_text())
+        self.assertIn("PORT=4323", env_file.read_text())
+        self.assertIn("Sushi is up!", result.stdout)
+
+    def test_upgrade_refuses_a_missing_installation(self):
+        result = self.run_installer("--upgrade")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No existing Sushi installation found", result.stderr)
+
+    def test_upgrade_rejects_conflicting_flags(self):
+        for args in (("--upgrade", "--reinstall", "--build"),
+                     ("--upgrade", "--uninstall", "--prebuilt"),
+                     ("--upgrade", "--https", "sushi.example.com")):
+            result = self.run_installer(*args)
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertNotEqual(result.stderr, "")
+
     def test_help_works_when_script_is_piped(self):
         result = subprocess.run(["bash", "-c", f"cat {shlex.quote(str(SCRIPT))} | bash -s -- --help"],
                                 env=self.env, text=True, capture_output=True, timeout=10)

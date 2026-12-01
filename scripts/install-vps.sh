@@ -44,6 +44,7 @@ WAIT_SECONDS=180
 ASSUME_YES=0
 REINSTALL=0
 UNINSTALL=0
+UPGRADE=0
 COMPOSE_KIND=""
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -61,6 +62,8 @@ Usage: bash install-vps.sh [options]
   --dir PATH        Install directory (default ./sushi)
   --yes             Allow restarting an existing running Sushi container
   --reinstall       Recreate the existing installation, preserving data and configuration
+  --upgrade         Upgrade an existing installation in place (no prompts; pulls
+                    the latest image/source and restarts, keeping data and .env)
   --uninstall       Remove Docker services or Node build artifacts, keeping data
   --build           Build the image from source with Docker Compose
   --prebuilt        Pull the published image instead of building (fastest)
@@ -86,6 +89,7 @@ while [ $# -gt 0 ]; do
     --yes) ASSUME_YES=1; shift ;;
     --reinstall) REINSTALL=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
+--upgrade) UPGRADE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1 (try --help)" ;;
   esac
@@ -101,6 +105,9 @@ case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;; esac
 # port, download software, update .env, or delete volumes and user data.
 if [ "$UNINSTALL" -eq 1 ]; then
   [ "$REINSTALL" -eq 0 ] || die "--uninstall and --reinstall cannot be combined."
+  [ "$UPGRADE" -eq 0 ] || die "--uninstall and --upgrade cannot be combined."
+  [ "$REINSTALL" -eq 0 ] || die "--reinstall and --upgrade cannot be combined."
+  [ -z "$HTTPS_DOMAIN" ] || die "--upgrade does not set up HTTPS; rerun with --https your.domain on a normal install."
   [ -n "$FORCED_METHOD" ] || die "Choose the installed method with --prebuilt, --build, or --node."
   [ -f "$INSTALL_DIR/package.json" ] && [ -f "$INSTALL_DIR/.env" ] || die "No existing Sushi installation found at $INSTALL_DIR."
   [ ! -L "$INSTALL_DIR" ] || die "Refusing to uninstall through a symlinked installation directory."
@@ -241,9 +248,46 @@ choose_port() {
   fi
 }
 
+# Non-interactive upgrade: keep the saved port and the original install method,
+# pull the latest source or image and restart. No prompts at all, so
+# `curl ... | bash -s -- --upgrade --dir ~/sushi` works unattended over SSH.
+choose_upgrade() {
+  local existing="" answer=""
+  # Port: an explicit --port wins; otherwise the saved PORT stays untouched.
+  if [ "$PORT_EXPLICIT" -eq 1 ]; then
+    valid_port "$PORT" || die "Invalid web UI port '$PORT' (choose 1–65535)."
+    PORT="$((10#$PORT))"
+  else
+    existing="$(saved_port)"
+    if [ -n "$existing" ]; then
+      valid_port "$existing" || die "Invalid PORT in $INSTALL_DIR/.env. Fix it or supply --port."
+      PORT="$existing"
+    else
+      PORT="3000"
+    fi
+  fi
+  valid_port "$PORT" || die "Invalid web UI port '$PORT' (choose 1–65535)."
+  PORT="$((10#$PORT))"
+
+  # Method: an explicit flag wins; otherwise detect how Sushi was installed.
+  if [ -n "$FORCED_METHOD" ]; then
+    MODE="$FORCED_METHOD"
+  elif [ -f "$INSTALL_DIR/docker-compose.prebuilt.yml" ]; then
+    MODE="prebuilt"
+  elif [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
+    MODE="build"
+  elif [ -f "$INSTALL_DIR/sushi.pid" ] || [ -f "$INSTALL_DIR/.sushi/sushi.pid" ]; then
+    MODE="node"
+  else
+    die "Cannot tell how Sushi was installed at $INSTALL_DIR — pass --prebuilt, --build, or --node."
+  fi
+}
+
 # An existing installation is recognized by its configuration and source checkout.
 # Never remove the checkout, .env or volumes: they can contain irreplaceable data.
 choose_reinstall() {
+  # An upgrade is an explicit decision to recreate the services: no prompt.
+  [ "$UPGRADE" -eq 1 ] && return 0
   local tty_input="" answer=""
   if [ ! -f "$INSTALL_DIR/package.json" ] || [ ! -f "$INSTALL_DIR/.env" ]; then
     [ "$REINSTALL" -eq 0 ] || die "No existing Sushi installation found at $INSTALL_DIR."
@@ -271,9 +315,6 @@ choose_reinstall() {
     *) die "Installation cancelled; nothing was changed." ;;
   esac
 }
-
-choose_reinstall
-choose_port
 
 # ---------------------------------------------------------------- privileges ---
 SUDO=""
@@ -317,7 +358,18 @@ choose_method() {
   done
 }
 
-choose_method
+choose_reinstall
+if [ "$UPGRADE" -eq 1 ]; then
+  # Validate the existing installation before anything else.
+  [ -f "$INSTALL_DIR/package.json" ] && [ -f "$INSTALL_DIR/.env" ] || die "No existing Sushi installation found at $INSTALL_DIR. Run the installer without --upgrade first (or --uninstall to remove it)."
+  grep -Eq '"name"[[:space:]]*:[[:space:]]*"sushi"' "$INSTALL_DIR/package.json" || die "This directory is not a Sushi checkout."
+  [ ! -L "$INSTALL_DIR" ] || die "Refusing to upgrade through a symlinked installation directory."
+  INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+  choose_upgrade
+else
+  choose_port
+  choose_method
+fi
 
 # --------------------------------------------------------------- addressing ---
 # Sushi is usually opened by IP before a domain exists, so the summary shows a
@@ -417,6 +469,7 @@ check_domain_dns() {
 # Optional domain prompt. Pressing Enter (or having no terminal) skips HTTPS and
 # leaves Sushi on its plain http://<ip>:<port> URL.
 ask_domain() {
+  [ "$UPGRADE" -eq 0 ] || return 0
   [ -z "$HTTPS_DOMAIN" ] || return 0
   [ "$SKIP_DOMAIN_PROMPT" -eq 0 ] || return 0
   local tty_input="" answer="" domain=""
@@ -507,6 +560,8 @@ install_docker() {
 }
 
 confirm_existing_container() {
+  # An upgrade explicitly restarts the services: no confirmation prompt.
+  [ "$UPGRADE" -eq 0 ] || return 0
   local running answer tty_input=""
   running="$($SUDO docker inspect --format '{{.State.Running}}' sushi 2>/dev/null || true)"
   [ "$running" = "true" ] || return 0
@@ -562,11 +617,18 @@ ensure_source() {
       local branch changes
       branch="$(git -C "$INSTALL_DIR" branch --show-current 2>/dev/null || true)"
       changes="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)"
-      if [ "$branch" != main ] || [ -n "$changes" ]; then
+      if [ "$UPGRADE" -eq 1 ]; then
+        # An upgrade must bring the checkout to the latest main.
+        [ "$branch" = main ] ||           die "Checkout is on branch '$branch', not main — switch to main and rerun with --upgrade."
+        [ -z "$changes" ] ||           die "Checkout has uncommitted changes — commit or stash them, then rerun with --upgrade."
+        ( cd "$INSTALL_DIR" && GIT_TERMINAL_PROMPT=0 git pull --ff-only </dev/null >/dev/null 2>&1 ) &&           ok "Pulled the latest Sushi" ||           die "Could not pull the latest Sushi — fix conflicts and rerun with --upgrade."
+      elif [ "$branch" != main ] || [ -n "$changes" ]; then
         warn "Checkout is not a clean main branch; using it without pulling. Review it before upgrading."
       else
-        ( cd "$INSTALL_DIR" && GIT_TERMINAL_PROMPT=0 git pull --ff-only </dev/null >/dev/null 2>&1 ) && ok "Updated the existing checkout" || warn "Could not git pull — continuing with the local copy"
+        ( cd "$INSTALL_DIR" && GIT_TERMINAL_PROMPT=0 git pull --ff-only </dev/null >/dev/null 2>&1 ) &&           ok "Updated the existing checkout" || warn "Could not git pull — continuing with the local copy"
       fi
+    elif [ "$UPGRADE" -eq 1 ]; then
+      warn "Installed from a tarball, so the source cannot be updated automatically — continuing with the local copy."
     fi
     return 0
   fi
@@ -702,24 +764,36 @@ case "$MODE" in
     ensure_source
     write_env
     if [ "$MODE" = "prebuilt" ]; then
-      bold "Pulling the prebuilt image and starting Sushi + guacd…"
+      if [ "$UPGRADE" -eq 1 ]; then
+        bold "Pulling the latest Sushi image and upgrading Sushi + guacd…"
+      else
+        bold "Pulling the prebuilt image and starting Sushi + guacd…"
+      fi
       if [ -f docker-compose.prebuilt.yml ]; then
-        if [ "$REINSTALL" -eq 1 ]; then
+        if [ "$UPGRADE" -eq 1 ]; then
+          # pull first: a plain "up -d" reuses a locally cached image.
+          run_compose -f docker-compose.prebuilt.yml pull ||             die "Could not pull the published image — check your internet connection and rerun."
+        fi
+        if [ "$REINSTALL" -eq 1 ] || [ "$UPGRADE" -eq 1 ]; then
           run_compose -f docker-compose.prebuilt.yml up -d --force-recreate || die "docker compose failed"
         else
           run_compose -f docker-compose.prebuilt.yml up -d || die "docker compose failed"
         fi
       else
         warn "docker-compose.prebuilt.yml missing — falling back to a local build"
-        if [ "$REINSTALL" -eq 1 ]; then
+        if [ "$REINSTALL" -eq 1 ] || [ "$UPGRADE" -eq 1 ]; then
           run_compose up -d --build --force-recreate || die "docker compose failed"
         else
           run_compose up -d --build || die "docker compose failed"
         fi
       fi
     else
-      bold "Building and starting Sushi + Apache Guacamole (first build takes a few minutes)…"
-      if [ "$REINSTALL" -eq 1 ]; then
+      if [ "$UPGRADE" -eq 1 ]; then
+        bold "Building and upgrading Sushi + Apache Guacamole…"
+      else
+        bold "Building and starting Sushi + Apache Guacamole (first build takes a few minutes)…"
+      fi
+      if [ "$REINSTALL" -eq 1 ] || [ "$UPGRADE" -eq 1 ]; then
         run_compose up -d --build --force-recreate || die "docker compose failed"
       else
         run_compose up -d --build || die "docker compose failed"
@@ -743,6 +817,25 @@ case "$MODE" in
         fi
       done
       warn "Ensure any manually managed Sushi service is stopped before reinstalling Node.js."
+    elif [ "$UPGRADE" -eq 1 ]; then
+      # An upgrade explicitly replaces the running server.
+      for pid_file in "$INSTALL_DIR/sushi.pid" "$INSTALL_DIR/.sushi/sushi.pid"; do
+        if [ -f "$pid_file" ]; then
+          old_pid="$(cat "$pid_file")"
+          if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+            warn "Stopping the previous Sushi process (pid $old_pid)…"
+            kill "$old_pid" 2>/dev/null || true
+            for _ in 1 2 3 4 5; do
+              kill -0 "$old_pid" 2>/dev/null || break
+              sleep 1
+            done
+            if kill -0 "$old_pid" 2>/dev/null; then
+              kill -9 "$old_pid" 2>/dev/null || true
+            fi
+          fi
+        fi
+      done
+      warn "If you manage Sushi with a custom service manager, restart it after the build."
     fi
     ensure_node
     if [ "$REINSTALL" -eq 1 ]; then
@@ -751,7 +844,7 @@ case "$MODE" in
     fi
     ensure_source
     cd "$INSTALL_DIR"
-    if [ "$REINSTALL" -eq 1 ] || [ ! -d node_modules ]; then
+    if [ "$REINSTALL" -eq 1 ] || [ "$UPGRADE" -eq 1 ] || [ ! -d node_modules ]; then
       bold "Installing dependencies…"; npm ci --no-audit --no-fund || npm install --no-audit --no-fund || die "Dependency installation failed"
     fi
     bold "Building…"

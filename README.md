@@ -546,11 +546,18 @@ updated only when it is on a clean `main` branch; otherwise the installer warns
 and uses the local copy.
 
 ```bash
-# Unattended upgrade (may terminate active Sushi SSH terminals)
-curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --port 8080 --yes
+# Unattended upgrade: pulls the latest image/source and restarts, keeping
+# your port, .env, vault and data. No prompts.
+curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --upgrade --dir ~/sushi
 ```
 
-On a VPS, **Launchpad → Upgrade Sushi on VPS** (also in Settings) provides commands for existing Compose and Node.js installs. Run the matching command from the installation directory in an independent SSH session; the guide does not execute upgrades automatically. Back up first, and expect active Sushi terminals and shared sessions to disconnect.
+On a VPS, open **Launchpad → Upgrade Sushi on VPS** (also in Settings) for the one-command upgrade:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --upgrade --dir ~/sushi
+```
+
+It detects your existing install method (Docker prebuilt, source build or Node.js), pulls the latest image or source, restarts Sushi, and keeps your port, `.env`, vault and data — no prompts. The modal also lists the per-method commands (`docker compose pull && up -d`, `git pull && docker compose up -d --build`, `git pull && npm ci && npm run build`) for manual upgrades. Run from an independent SSH session; back up first, and expect active Sushi terminals and shared sessions to disconnect.
 
 Docker is the primary setup; the other deployment methods remain available:
 
@@ -568,8 +575,9 @@ Docker is the primary setup; the other deployment methods remain available:
 Useful installer flags: `--port 8080`, `--dir ~/sushi`, `--https your.domain` (adds Caddy with
 automatic HTTPS; `--domain your.domain` is an alias), `--no-domain` (skip the optional domain
 prompt), `--yes` (allow restarting an existing Sushi container), `--prebuilt` (pull the published image — recommended),
-`--build` (compile from source; Python: `--docker`), `--node` (no Docker: Node.js), and
-`--foreground` (Python: keep it in this terminal). The VPS installer preserves credentials and data on reruns, updating only `PORT`
+`--build` (compile from source; Python: `--docker`), `--node` (no Docker: Node.js),
+`--upgrade` (upgrade an existing installation in place — pulls the latest image/source and restarts,
+keeping credentials and data; no prompts), and `--foreground` (Python: keep it in this terminal). The VPS installer preserves credentials and data on reruns, updating only `PORT`
 in an existing `.env`. The Compose volume is not deleted by ordinary `docker compose down`
 (do not add `-v`). Restarting or upgrading the container **ends its active SSH PTYs**;
 let important interactive commands finish first.

@@ -10,6 +10,7 @@ Sushi — one-click installer (Python 3.9+, no third-party packages).
     python3 install.py --port 8080      # pick a port without prompting
     python3 install.py --dir ~/sushi    # pick an install directory
     python3 install.py --no-start       # install + build only
+    python3 install.py --upgrade        # upgrade an existing installation in place (no prompts)
 
 Without --port or a PORT environment variable, the installer asks for the web UI
 port before doing anything else. Likewise, without --docker / --prebuilt / --node
@@ -264,12 +265,49 @@ def require_docker() -> None:
 # --------------------------------------------------------------------------- #
 # source download
 # --------------------------------------------------------------------------- #
-def download_source(target: str, branch: str, ref: str | None) -> None:
-    """Clone (preferred) or download a tarball of the repository into `target`."""
+def download_source(target: str, branch: str, ref: str | None, upgrade: bool = False) -> None:
+    """Clone (preferred) or download a tarball of the repository into `target`.
+
+    When `upgrade` is set and the checkout already exists, fast-forward it to
+    the latest `branch` instead of reusing it as-is.
+    """
     if os.path.isdir(os.path.join(target, ".git")) or os.path.isfile(
         os.path.join(target, "install.py")
     ):
         ok(f"Reusing the existing checkout at {target}")
+        if upgrade:
+            git = which("git")
+            if git is None:
+                warn("git is not installed; cannot update the source — continuing with the local copy")
+            elif not os.path.isdir(os.path.join(target, ".git")):
+                warn(
+                    "Installed from a tarball, so the source cannot be updated automatically — "
+                    "continuing with the local copy"
+                )
+            else:
+                current = (
+                    subprocess.run(
+                        [git, "-C", target, "branch", "--show-current"],
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+                )
+                changes = subprocess.run(
+                    [git, "-C", target, "status", "--porcelain", "--untracked-files=no"],
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                if current != branch or changes:
+                    fail(
+                        f"Checkout is not a clean {branch} branch; "
+                        "commit or stash changes and rerun with --upgrade.",
+                    )
+                step(f"Pulling the latest Sushi ({branch})…")
+                if subprocess.run([git, "-C", target, "pull", "--ff-only"], cwd=target).returncode != 0:
+                    fail(
+                        "Could not pull the latest Sushi — fix conflicts and rerun with --upgrade.",
+                    )
+                ok("Pulled the latest Sushi")
         return
 
     os.makedirs(target, exist_ok=True)
@@ -679,7 +717,7 @@ def install_with_node(args: argparse.Namespace, target: str) -> int:
     env = dict(os.environ)
     env.setdefault("NEXT_TELEMETRY_DISABLED", "1")
 
-    if not os.path.isdir(os.path.join(target, "node_modules")):
+    if args.upgrade or not os.path.isdir(os.path.join(target, "node_modules")):
         step("Installing dependencies (npm ci) — this takes a minute…")
         if run(["npm", "ci", "--no-audit", "--no-fund"], cwd=target, env=env) != 0:
             warn("npm ci failed — retrying with npm install")
@@ -755,7 +793,15 @@ def install_with_docker(args: argparse.Namespace, target: str) -> int:
 
     prebuilt = args.method == "prebuilt"
     if prebuilt:
-        step("Pulling the published image and starting Sushi + guacd…")
+        step(
+            "Pulling the latest Sushi image and upgrading Sushi + guacd…"
+            if args.upgrade
+            else "Pulling the published image and starting Sushi + guacd…"
+        )
+        if args.upgrade:
+            # A plain "up -d" reuses a locally cached image, so pull first.
+            if run(["docker", "compose", "-f", "docker-compose.prebuilt.yml", "pull"], cwd=target) != 0:
+                fail("Could not pull the published image.", "Check your internet connection and rerun with --upgrade.")
         cmd = ["docker", "compose", "-f", "docker-compose.prebuilt.yml", "up", "-d"]
         fail_hint = "Run `docker compose -f docker-compose.prebuilt.yml up -d` in the directory to see the error."
     else:
@@ -844,6 +890,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-start", action="store_true", help="install and build, but do not start the server")
     parser.add_argument("--timeout", type=int, default=180, help="seconds to wait for the health check (default: 180)")
     parser.add_argument("--version", action="version", version="Sushi installer 1.0.0")
+    parser.add_argument(
+        "--upgrade",
+        action="store_true",
+        help="upgrade an existing installation in place (no prompts; pulls the latest source/image and restarts)",
+    )
     return parser.parse_args(argv)
 
 
@@ -858,9 +909,59 @@ def main(argv: list[str]) -> int:
 
     step(f"Install directory: {target}")
 
-    args.port = choose_port(args, target)
-    args.method = choose_method(args, argv)
-    print(Style.dim(f"  Port {args.port} · Method: {args.method}"))
+    if args.upgrade:
+        # Upgrade an existing installation in place: no interactive prompts.
+        if not os.path.isfile(os.path.join(target, "package.json")) or not os.path.isfile(
+            os.path.join(target, ".env")
+        ):
+            fail(
+                f"No existing Sushi installation found at {target}. "
+                "Run the installer without --upgrade first."
+            )
+        try:
+            with open(os.path.join(target, "package.json"), encoding="utf-8", errors="replace") as handle:
+                package = handle.read()
+        except OSError:
+            fail(f"No existing Sushi installation found at {target}.")
+        if not re.search(r'"name"[[:space:]]*:[[:space:]]*"sushi"', package):
+            fail("This directory is not a Sushi checkout.")
+        env_file = os.path.join(target, ".env")
+        if os.path.lexists(env_file) and os.path.islink(env_file):
+            fail("Refusing to upgrade through a symlinked installation directory.")
+        target = os.path.realpath(target)
+
+        # Port: an explicit --port wins; otherwise keep the saved PORT.
+        if args.port is not None:
+            if not is_valid_port_value(args.port):
+                fail(f"Invalid web UI port '{args.port}' (choose 1–65535).")
+            args.port = int(args.port)
+        else:
+            saved = read_saved_port(target)
+            if saved is not None and not is_valid_port_value(saved):
+                fail(f"Invalid PORT in {env_file}.", "Fix it or supply --port.")
+            args.port = int(saved) if saved else DEFAULT_PORT
+
+        # Method: an explicit flag wins; otherwise detect how Sushi was installed.
+        args.method = explicit_method(argv)
+        if args.method is None:
+            if os.path.isfile(os.path.join(target, "docker-compose.prebuilt.yml")):
+                args.method = "prebuilt"
+            elif os.path.isfile(os.path.join(target, "docker-compose.yml")):
+                args.method = "build"
+            elif os.path.isfile(
+                os.path.join(target, "sushi.pid")
+            ) or os.path.isfile(os.path.join(target, ".sushi", "sushi.pid")):
+                args.method = "node"
+            else:
+                fail(
+                    f"Cannot tell how Sushi was installed at {target} — "
+                    "pass --prebuilt, --build, or --node.",
+                )
+        print(Style.dim(f"  Port {args.port} · Method: {args.method} · Upgrade"))
+    else:
+        args.port = choose_port(args, target)
+        args.method = choose_method(args, argv)
+        print(Style.dim(f"  Port {args.port} · Method: {args.method}"))
 
     os.makedirs(target, exist_ok=True)
 

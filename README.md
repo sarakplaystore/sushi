@@ -495,6 +495,25 @@ change the port, update your firewall and any existing reverse proxy. For an
 unattended reinstall, use `--reinstall --yes` with `--dir`, the original method
 and optionally `--port`; `--yes` alone does not select reinstall.
 
+### Uninstall from a VPS
+
+Run the installer with `--uninstall`, the **original installation directory** and
+method (`--prebuilt`, `--build`, or `--node`). For example:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --uninstall --dir ~/sushi --prebuilt
+```
+
+Confirm the prompt; for unattended operation add `--yes`. This disconnects active
+sessions. Docker uninstall removes only the Sushi and guacd containers verified as
+belonging to that Compose directory and disables a matching installer-created
+systemd unit. The unit file and any custom service may need manual cleanup. For a
+Node installation, stop its service (including any manually managed process) first;
+the installer refuses a live recorded PID and removes only the build and dependencies.
+The checkout, `.env`, vault, local data, Docker volumes and external stores are
+**not deleted**, and Caddy and firewall rules are unchanged. Back up the data and
+review those resources separately if you later want to delete them permanently.
+
 Before changing project files, the installer checks that Docker's daemon and Compose
 are reachable. If a container named `sushi` is already running, it warns that a
 restart can terminate active SSH sessions and asks for confirmation. On an

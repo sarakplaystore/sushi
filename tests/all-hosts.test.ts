@@ -157,6 +157,36 @@ const profile = (over: Partial<HostProfile>): HostProfile => ({
     "the launchpad is not rendered underneath the list"
   );
 
+  // The list is an overlay on the stage: the tab bar above it must stay a way
+  // out. Selecting any tab (Launchpad or an SSH/SFTP/RDP session) and opening a
+  // host from anywhere dismiss the overlay — otherwise the user is stuck on All
+  // hosts with a highlighted session tab that never appears.
+  assert.match(
+    workspace,
+    /const selectActiveTab = useCallback\([\s\S]{0,500}leaveAllHostsView\(\);/,
+    "selecting any workspace tab leaves the All-hosts overlay"
+  );
+  assert.match(
+    workspace,
+    /const openSessionTab = useCallback\([\s\S]{0,1200}leaveAllHostsView\(\);/,
+    "opening a session (sidebar, quick connect, a host card) leaves the overlay"
+  );
+  assert.match(
+    workspace,
+    /const resumeRetainedPty = useCallback\(\(entry: RetainedPty\) => \{\s*leaveAllHostsView\(\);/,
+    "resuming a saved terminal leaves the overlay"
+  );
+  assert.match(
+    workspace,
+    /const isActive = !allHostsView\.enabled && activeTabId === tab\.id;/,
+    "no session is active while the list covers the stage"
+  );
+  assert.match(
+    workspace,
+    /onClick=\{enterAllHostsView\}[\s\S]{0,700}All hosts\s*<\/button>/,
+    "the workspace header has an All hosts tab that opens the view"
+  );
+
   const page = read("src/components/AllHostsPage.tsx");
   assert.match(page, /Opening your vault to read host names/, "loading copy is honest");
   assert.match(page, /No saved hosts yet/, "empty state is distinguishable from loading");

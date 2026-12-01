@@ -276,8 +276,11 @@ export function SushiWorkspace() {
 
   /** Leaves the All-hosts view: back to the ordinary workspace URL. */
   const leaveAllHostsView = useCallback(() => {
+    const wasEnabled = allHostsViewRef.current;
     allHostsViewRef.current = false;
-    setAllHostsView({ enabled: false, deepLinkHostId: null });
+    if (wasEnabled) {
+      setAllHostsView({ enabled: false, deepLinkHostId: null });
+    }
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       if (params.get("view") === "hosts") {
@@ -285,6 +288,20 @@ export function SushiWorkspace() {
         const query = params.toString();
         window.history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
       }
+    }
+  }, []);
+
+  /**
+   * Opens the All-hosts view on a real, reloadable URL (`/?view=hosts`). The list
+   * is an overlay on the workspace stage, so every way back to a session — the
+   * Launchpad tab, any SSH/SFTP/RDP tab, opening a host — leaves it again.
+   */
+  const enterAllHostsView = useCallback(() => {
+    allHostsViewRef.current = true;
+    setAllHostsView({ enabled: true, deepLinkHostId: null });
+    setMobileSidebarOpen(false);
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", `${window.location.pathname}?view=hosts`);
     }
   }, []);
 
@@ -1427,11 +1444,15 @@ export function SushiWorkspace() {
 
   const selectActiveTab = useCallback(
     (nextTabId: string) => {
+      // The All-hosts list overlays the stage. Selecting any tab — Launchpad or
+      // an SSH/SFTP/RDP session — must dismiss it, or the tab bar would point at
+      // a session the list still covers and the user is stuck on All hosts.
+      leaveAllHostsView();
       setActiveTabId(nextTabId);
       persistTabsLocally(tabsRef.current, nextTabId, true);
       scheduleWorkspaceSync();
     },
-    [persistTabsLocally, scheduleWorkspaceSync]
+    [leaveAllHostsView, persistTabsLocally, scheduleWorkspaceSync]
   );
 
   const openSessionTab = useCallback(
@@ -1448,6 +1469,9 @@ export function SushiWorkspace() {
       resumeRun?: ResumableRun
     ) => {
       setMobileSidebarOpen(false);
+      // Opening a session from anywhere (sidebar, quick connect, a host card,
+      // the All-hosts list) lands on that session, never behind the list overlay.
+      leaveAllHostsView();
       const proto = overrideProtocol || profile.protocol;
       const resolved = resolveProfileWithKeychain(
         { ...profile, protocol: proto },
@@ -1482,11 +1506,12 @@ export function SushiWorkspace() {
       persistTabsLocally(nextTabs, tabId, true);
       scheduleWorkspaceSync();
     },
-    [enforceKeyWhitelist, persistTabsLocally, scheduleWorkspaceSync, sshKeys]
+    [enforceKeyWhitelist, leaveAllHostsView, persistTabsLocally, scheduleWorkspaceSync, sshKeys]
   );
 
   /** Reopen a specifically identified PTY; never select one merely by host name. */
   const resumeRetainedPty = useCallback((entry: RetainedPty) => {
+    leaveAllHostsView();
     const existing = tabsRef.current.find((tab) => tab.id === entry.tabId);
     if (existing) {
       selectActiveTab(existing.id);
@@ -1514,7 +1539,7 @@ export function SushiWorkspace() {
     setActiveTabId(tabId);
     persistTabsLocally(nextTabs, tabId, true);
     scheduleWorkspaceSync();
-  }, [enforceKeyWhitelist, hosts, persistTabsLocally, scheduleWorkspaceSync, selectActiveTab, sshKeys]);
+  }, [enforceKeyWhitelist, hosts, leaveAllHostsView, persistTabsLocally, scheduleWorkspaceSync, selectActiveTab, sshKeys]);
 
   const forgetSavedPty = useCallback((entry: RetainedPty) => {
     if (!window.confirm("Forget this saved terminal? This does not stop it. You will lose this browser's way to resume it, and the gateway may keep it until its idle limit.")) return;
@@ -2227,6 +2252,11 @@ export function SushiWorkspace() {
     }
     return items;
   }, [sshTabFolders, tabs]);
+  /**
+   * While the All-hosts list overlays the stage, only its own tab is highlighted:
+   * the session underneath is not what the user is looking at.
+   */
+  const stripActiveTabId = allHostsView.enabled ? null : activeTabId;
   unifiedHostsRef.current = unifiedHosts;
 
   const createHostFolder = useCallback(async (entries: UnifiedHost[], folderName: string) => {
@@ -2712,7 +2742,7 @@ export function SushiWorkspace() {
             type="button"
             onClick={() => selectActiveTab("launchpad")}
             className={`flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-              activeTabId === "launchpad"
+              stripActiveTabId === "launchpad"
                 ? "bg-[#171d2b] text-white shadow-xs"
                 : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
             }`}
@@ -2742,7 +2772,7 @@ export function SushiWorkspace() {
                       const nextName = window.prompt("Rename SSH folder:", folder.name);
                       if (nextName?.trim()) setSshTabFolders((previous) => previous.map((item) => item.id === folder.id ? { ...item, name: nextName.trim() } : item));
                     }}
-                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${members.some((candidate) => candidate.id === activeTabId) ? "border-[#ff6b57]/35 bg-[#171d2b] text-white" : "border-white/8 text-slate-300 hover:bg-white/[0.04]"}`}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${members.some((candidate) => candidate.id === stripActiveTabId) ? "border-[#ff6b57]/35 bg-[#171d2b] text-white" : "border-white/8 text-slate-300 hover:bg-white/[0.04]"}`}
                     title={`${folder.name}: ${members.map((member) => member.title).join(", ")} · right-click to rename`}
                   >
                     <FolderKanban className="h-3.5 w-3.5 text-amber-300" />
@@ -2764,7 +2794,7 @@ export function SushiWorkspace() {
                         <button type="button" onClick={() => setSshTabFolders((previous) => previous.filter((item) => item.id !== folder.id))} className="text-slate-400 hover:text-white" title="Ungroup sessions">Ungroup</button>
                       </div>
                       {members.map((member) => (
-                        <button key={member.id} type="button" onClick={() => { selectActiveTab(member.id); setOpenSshFolderId(null); }} className={`block w-full truncate rounded-lg px-2 py-1.5 text-left text-xs ${activeTabId === member.id ? "bg-white/10 text-white" : "text-slate-300 hover:bg-white/6"}`}>
+                        <button key={member.id} type="button" onClick={() => { selectActiveTab(member.id); setOpenSshFolderId(null); }} className={`block w-full truncate rounded-lg px-2 py-1.5 text-left text-xs ${stripActiveTabId === member.id ? "bg-white/10 text-white" : "text-slate-300 hover:bg-white/6"}`}>
                           {member.title}
                         </button>
                       ))}
@@ -2774,7 +2804,7 @@ export function SushiWorkspace() {
               );
             }
             const tab = item.tab;
-            const active = activeTabId === tab.id;
+            const active = stripActiveTabId === tab.id;
             const Icon =
               tab.protocol === "rdp"
                 ? Monitor
@@ -2846,6 +2876,23 @@ export function SushiWorkspace() {
             );
           })}
 
+          {/* All hosts — every machine in one table, the in-app `/hosts` view.
+              Selecting any other tab leaves the list again (see selectActiveTab). */}
+          <button
+            type="button"
+            onClick={enterAllHostsView}
+            aria-current={allHostsView.enabled ? "page" : undefined}
+            title="All hosts — every machine, one table (/hosts)"
+            className={`flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              allHostsView.enabled
+                ? "bg-[#171d2b] text-white shadow-xs"
+                : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+            }`}
+          >
+            <Server className="h-3.5 w-3.5 text-sky-400" />
+            All hosts
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -2876,12 +2923,10 @@ export function SushiWorkspace() {
                     ? whitelistBannerError
                     : null
                 }
-                onOpen={(entry, protocol) => {
-                  leaveAllHostsView();
-                  openUnifiedHost(entry, protocol);
-                }}
+                onOpen={(entry, protocol) => openUnifiedHost(entry, protocol)}
                 onNewHost={() => {
-                  leaveAllHostsView();
+                  // The dialog overlays the list; saving + connecting opens the
+                  // session (and leaves the list), cancelling keeps browsing it.
                   setEditingProfile(null);
                   setHostModalIntent(null);
                   setHostModalOpen(true);
@@ -3707,6 +3752,14 @@ export function SushiWorkspace() {
                   >
                     Show quick connect
                   </button>
+                  <button
+                    type="button"
+                    className="flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1.5 text-slate-300 hover:bg-white/8"
+                    onClick={enterAllHostsView}
+                  >
+                    <Server className="h-3.5 w-3.5 text-sky-400" />
+                    All hosts &amp; API
+                  </button>
                 </div>
               </div>
             )}
@@ -3714,7 +3767,9 @@ export function SushiWorkspace() {
 
           {/* Mounted Protocol Session Views (stay alive across tab switches!) */}
           {tabs.map((tab) => {
-            const isActive = activeTabId === tab.id;
+            // The All-hosts list covers the stage: sessions stay mounted (alive)
+            // but none is active while it is shown, exactly like the launchpad.
+            const isActive = !allHostsView.enabled && activeTabId === tab.id;
             return (
               <div
                 key={tab.id}

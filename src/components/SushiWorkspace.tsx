@@ -2207,8 +2207,18 @@ export function SushiWorkspace() {
    * The vault itself is untouched: edit/delete still act on the real profiles.
    */
   const unifiedHosts = useMemo(() => mergeHosts(hosts), [hosts]);
-  const activeSshHostKeys = useMemo(
-    () => new Set(tabs.filter((tab) => tab.protocol === "ssh").map((tab) => unifiedHostKey(tab.profile))),
+  const activeHostKeysByProtocol = useMemo(
+    () => {
+      const byProtocol: Record<ProtocolType, Set<string>> = {
+        ssh: new Set(),
+        sftp: new Set(),
+        rdp: new Set(),
+      };
+      for (const tab of tabs) {
+        byProtocol[tab.protocol].add(unifiedHostKey(tab.profile));
+      }
+      return byProtocol;
+    },
     [tabs]
   );
   useEffect(() => {
@@ -2552,7 +2562,7 @@ export function SushiWorkspace() {
                   onSearchChange={setHostSearch}
                   onOpen={(entry, protocol) => openUnifiedHost(entry, protocol)}
                   onEdit={handleEditHost}
-                  activeSshHostKeys={activeSshHostKeys}
+                  activeHostKeysByProtocol={activeHostKeysByProtocol}
                   onCreateFolder={createHostFolder}
                 />
               </div>
@@ -2567,7 +2577,7 @@ export function SushiWorkspace() {
               searchInputRef={searchInputRef}
               onOpen={(entry, protocol) => openUnifiedHost(entry, protocol)}
               onEdit={handleEditHost}
-              activeSshHostKeys={activeSshHostKeys}
+              activeHostKeysByProtocol={activeHostKeysByProtocol}
               onCreateFolder={createHostFolder}
               onNewHost={() => {
                 setEditingProfile(null);

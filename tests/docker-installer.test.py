@@ -29,6 +29,12 @@ class ReadmeInstallTest(unittest.TestCase):
         self.assertIn(command, top_section)
         self.assertIn("3000", top_section)
         self.assertIn("#quick-start", top_section)
+        self.assertIn("--uninstall --dir ~/sushi --prebuilt", top_section)
+        self.assertIn("#uninstall-methods-and-precautions", top_section)
+        uninstall = readme.split("### Uninstall methods and precautions", 1)[1].split("\n### ", 1)[0]
+        for method in ("--prebuilt", "--build", "--node"):
+            self.assertIn(f"--uninstall --dir ~/sushi {method}", uninstall)
+        self.assertIn("**not deleted**", uninstall)
         self.assertIn("HTTPS", top_section)
         self.assertIn("#one-click-docker-install", readme.split("## Quick Start", 1)[1])
 

@@ -121,6 +121,8 @@ import { TranslatePanel } from "@/components/TranslatePanel";
 
 interface SshTerminalSessionProps {
   tabId: string;
+  openShareRequested?: boolean;
+  onShareRequestHandled?: () => void;
   profile: HostProfile;
   isActive: boolean;
   initialPath?: string;
@@ -225,6 +227,8 @@ type SecretPrompt =
   | { action: "run"; command: string; elevateUser: string };
 
 export function SshTerminalSession({
+  openShareRequested,
+  onShareRequestHandled,
   tabId,
   profile,
   isActive,
@@ -277,6 +281,11 @@ export function SshTerminalSession({
 
   // ---- team sharing (one shell, many people) ---------------------------------
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  useEffect(() => {
+    if (!openShareRequested) return;
+    setShareModalOpen(true);
+    onShareRequestHandled?.();
+  }, [openShareRequested, onShareRequestHandled]);
   /** Non-null exactly while this tab's shell is published to the team. */
   const [sharedInfo, setSharedInfo] = useState<SharedSessionView | null>(null);
   /** The 6-digit code minted when the share started (rotating replaces it). */

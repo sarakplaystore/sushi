@@ -100,7 +100,7 @@ async function main() {
   const { createRoot } = await import("react-dom/client");
   const { SushiWorkspace } = await import("../src/components/SushiWorkspace");
   const container = dom.window.document.getElementById("root")!;
-  const root = createRoot(container);
+  let root = createRoot(container);
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
   const settle = async () => { for (let i = 0; i < 8; i += 1) await flush(); };
 
@@ -137,8 +137,7 @@ async function main() {
     //    present in the tab bar underneath it.
     assert(listShown(), "the All-hosts list renders for /?view=hosts");
     assert(tabButton("prod web"), "the restored SFTP session tab is in the tab bar");
-    assert(tabButton("All hosts"), "the tab bar has an All hosts tab");
-    assert.equal(tabButton("All hosts")?.getAttribute("aria-current"), "page", "the All hosts tab is the active one");
+    assert(!tabButton("All hosts"), "the All hosts menu is removed");
     assert.notEqual(tabButton("prod web")?.getAttribute("aria-current"), "page", "the covered session tab is not highlighted");
     assert.equal(visibleSession(), undefined, "no session is active behind the list");
 
@@ -149,13 +148,15 @@ async function main() {
     assert.equal(tabButton("prod web")?.getAttribute("aria-current"), "page");
     assert.equal(search(), "", "leaving the list clears ?view=hosts from the URL");
 
-    // 3. The All hosts tab re-enters the list on a reloadable URL.
-    await click(tabButton("All hosts"), "the All hosts tab");
-    assert(listShown(), "the All hosts tab opens the list again");
-    assert.equal(search(), "?view=hosts", "entering the list gives it a real URL");
-    assert.equal(visibleSession(), undefined, "no session is active behind the list again");
-    assert.equal(tabButton("All hosts")?.getAttribute("aria-current"), "page");
-    assert.notEqual(tabButton("prod web")?.getAttribute("aria-current"), "page");
+    // Existing direct URLs still open the list, even though its menu was removed.
+    const openDirectUrl = async () => {
+      await act(async () => { root.unmount(); await flush(); });
+      dom.window.history.replaceState(null, "", "/?view=hosts");
+      root = createRoot(container);
+      await act(async () => { root.render(<SushiWorkspace />); await settle(); });
+      assert(listShown());
+    };
+    await openDirectUrl();
 
     // 4. Launchpad also leaves the list.
     await click(tabButton("Launchpad"), "the Launchpad tab");
@@ -165,7 +166,7 @@ async function main() {
 
     // 5. Opening a host from the sidebar while the list is up lands on the
     //    session, never behind the overlay.
-    await click(tabButton("All hosts"), "the All hosts tab");
+    await openDirectUrl();
     assert(listShown());
     const sidebarSftp = container.querySelector('button[aria-label="Open prod web as SFTP"]');
     await click(sidebarSftp ?? undefined, "the sidebar SFTP action");
@@ -175,14 +176,14 @@ async function main() {
 
     // 6. Opening a way in from the list itself still works, and "Back to
     //    workspace" remains a way out.
-    await click(tabButton("All hosts"), "the All hosts tab");
+    await openDirectUrl();
     assert(listShown());
     const rowSftp = container.querySelector('button[aria-label="Open prod web via SFTP"]');
     await click(rowSftp ?? undefined, "the list row SFTP action");
     assert(!listShown(), "a row's way in opens the session and leaves the list");
     assert(visibleSession(), "the row's session is visible");
 
-    await click(tabButton("All hosts"), "the All hosts tab");
+    await openDirectUrl();
     assert(listShown());
     await click(byTextIncludes("Back to workspace"), "Back to workspace");
     assert(!listShown(), "Back to workspace leaves the list");

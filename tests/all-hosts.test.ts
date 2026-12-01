@@ -145,11 +145,6 @@ const profile = (over: Partial<HostProfile>): HostProfile => ({
   assert.match(workspace, /import \{ AllHostsPage \}/, "the workspace imports the page");
   assert.match(workspace, /<AllHostsPage[\s\S]{0,400}hosts=\{unifiedHosts\}/, "it passes the merged vault hosts");
   assert.match(workspace, /params\.get\("view"\) !== "hosts"/, "it recognises /?view=hosts");
-  assert.match(
-    workspace,
-    /window\.history\.replaceState\(null, "", `\$\{window\.location\.pathname\}\?view=hosts`\)/,
-    "entering the view gives it a real, reloadable URL"
-  );
   assert.match(workspace, /leaveAllHostsViewRef\.current\(\)/, "a one-machine link leaves the list and opens its tab");
   assert.match(
     workspace,
@@ -181,11 +176,10 @@ const profile = (over: Partial<HostProfile>): HostProfile => ({
     /const isActive = !allHostsView\.enabled && activeTabId === tab\.id;/,
     "no session is active while the list covers the stage"
   );
-  assert.match(
-    workspace,
-    /onClick=\{enterAllHostsView\}[\s\S]{0,700}All hosts\s*<\/button>/,
-    "the workspace header has an All hosts tab that opens the view"
-  );
+  assert.doesNotMatch(workspace, /onClick=\{enterAllHostsView\}/, "All hosts is not a menu item");
+  assert.match(workspace, /Share SSH with another user/);
+  assert.match(workspace, /openShareRequested=\{shareRequestTab === tab.id\}/);
+
 
   const page = read("src/components/AllHostsPage.tsx");
   assert.match(page, /Opening your vault to read host names/, "loading copy is honest");

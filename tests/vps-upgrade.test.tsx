@@ -1,0 +1,20 @@
+import assert from "node:assert/strict";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { readFileSync } from "node:fs";
+import { VpsUpgradeModal } from "../src/components/VpsUpgradeModal";
+
+const closed = renderToStaticMarkup(<VpsUpgradeModal isOpen={false} onClose={() => {}} />);
+assert.equal(closed, "");
+const open = renderToStaticMarkup(<VpsUpgradeModal isOpen onClose={() => {}} />);
+assert.match(open, /Upgrade Sushi on your VPS/);
+assert.match(open, /independent SSH session/);
+assert.match(open, /disconnects active terminals/);
+assert.match(open, /docker compose -f docker-compose.prebuilt.yml pull/);
+assert.match(open, /git pull --ff-only &amp;&amp; docker compose up -d --build/);
+assert.match(open, /npm ci &amp;&amp; npm run build/);
+assert.match(open, /restart Sushi using your existing service manager/);
+const workspace = readFileSync("src/components/SushiWorkspace.tsx", "utf8");
+assert.match(workspace, /localCaps\?\.mode === "vps"[\s\S]{0,350}Upgrade Sushi on VPS/);
+assert.match(workspace, /<VpsUpgradeModal isOpen=\{vpsUpgradeOpen\}/);
+console.log("VPS upgrade guide tests passed.");

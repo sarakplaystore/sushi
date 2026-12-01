@@ -497,6 +497,8 @@ and uses the local copy.
 curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --port 8080 --yes
 ```
 
+On a VPS, **Launchpad → Upgrade Sushi on VPS** (also in Settings) provides commands for existing Compose and Node.js installs. Run the matching command from the installation directory in an independent SSH session; the guide does not execute upgrades automatically. Back up first, and expect active Sushi terminals and shared sessions to disconnect.
+
 Docker is the primary setup; the other deployment methods remain available:
 
 | You have | Run this | Notes |

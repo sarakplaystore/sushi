@@ -315,14 +315,76 @@ class ChooseMethodUnitTest(unittest.TestCase):
         self.assertEqual(self.choose([], ["nope", "build"]), "build")
 
     def test_choose_method_empty_line_uses_recommended(self):
-        with unittest.mock.patch.object(self.install, "recommended_method", lambda: "prebuilt"):
+        with unittest.mock.patch.object(
+            self.install, "recommended_method", lambda *_args, **_kwargs: "prebuilt"
+        ):
             self.assertEqual(self.choose([], [""]), "prebuilt")
 
     def test_recommended_method_falls_back_to_node_without_docker(self):
-        with unittest.mock.patch.object(self.install, "docker_available", lambda: False):
-            self.assertEqual(self.install.recommended_method(), "node")
+        big = {"ram_mb": 8192, "disk_gb": 100, "cpus": 4}
+        with unittest.mock.patch.object(self.install, "vps_specs", lambda path=None: big):
+            with unittest.mock.patch.object(self.install, "docker_available", lambda: False):
+                self.assertEqual(self.install.recommended_method(), "node")
+            with unittest.mock.patch.object(self.install, "docker_available", lambda: True):
+                self.assertEqual(self.install.recommended_method(), "prebuilt")
+
+    def test_recommended_method_downgrades_to_node_when_specs_are_short(self):
+        # Docker works, but the VPS is below the prebuilt image's minimums:
+        # Enter must never auto-select a method heavier than the machine can run.
         with unittest.mock.patch.object(self.install, "docker_available", lambda: True):
-            self.assertEqual(self.install.recommended_method(), "prebuilt")
+            for specs in (
+                {"ram_mb": 1024, "disk_gb": 100, "cpus": 4},   # too little RAM
+                {"ram_mb": 8192, "disk_gb": 4, "cpus": 4},     # too little disk
+                {"ram_mb": 8192, "disk_gb": 100, "cpus": None},  # unknown never blocks
+            ):
+                with unittest.mock.patch.object(
+                    self.install, "vps_specs", lambda path=None, _s=specs: _s
+                ):
+                    expected = "prebuilt" if specs["cpus"] is None else "node"
+                    self.assertEqual(self.install.recommended_method(), expected)
+
+    def test_enter_accepts_the_spec_checked_default(self):
+        # Enter on a tiny VPS with working Docker → the lighter Node.js install.
+        small = {"ram_mb": 900, "disk_gb": 40, "cpus": 2}
+        with unittest.mock.patch.object(self.install, "docker_available", lambda: True), \
+             unittest.mock.patch.object(self.install, "vps_specs", lambda path=None: small):
+            self.assertEqual(self.choose([], [""]), "node")
+        big = {"ram_mb": 8192, "disk_gb": 100, "cpus": 4}
+        with unittest.mock.patch.object(self.install, "docker_available", lambda: True), \
+             unittest.mock.patch.object(self.install, "vps_specs", lambda path=None: big):
+            self.assertEqual(self.choose([], [""]), "prebuilt")
+
+    def test_enter_prints_the_vps_check_note(self):
+        import contextlib
+
+        stdout = io.StringIO()
+        small = {"ram_mb": 512, "disk_gb": 2, "cpus": 1}
+        with unittest.mock.patch.object(self.install, "docker_available", lambda: True), \
+             unittest.mock.patch.object(self.install, "vps_specs", lambda path=None: small), \
+             contextlib.redirect_stdout(stdout):
+            self.assertEqual(self.choose([], [""]), "node")
+        note = stdout.getvalue()
+        self.assertIn("VPS check", note)
+        self.assertIn("512 MB RAM", note)
+        self.assertIn("lighter Node.js install", note)
+
+    def test_explicit_choice_over_specs_warns_but_is_honoured(self):
+        # Typing 2 (build) on a tiny VPS still works, with a warning first.
+        small = {"ram_mb": 512, "disk_gb": 2, "cpus": 1}
+        with unittest.mock.patch.object(self.install, "vps_specs", lambda path=None: small), \
+             unittest.mock.patch.object(self.install, "warn") as warning:
+            self.assertEqual(self.choose([], ["2"]), "build")
+        warning.assert_called_once()
+        message = warning.call_args[0][0]
+        self.assertIn("RAM 512 MB < 3072 MB", message)
+        self.assertIn("≥3072 MB RAM", message)
+
+    def test_explicit_choice_within_specs_does_not_warn(self):
+        big = {"ram_mb": 8192, "disk_gb": 100, "cpus": 4}
+        with unittest.mock.patch.object(self.install, "vps_specs", lambda path=None: big), \
+             unittest.mock.patch.object(self.install, "warn") as warning:
+            self.assertEqual(self.choose([], ["2"]), "build")
+        warning.assert_not_called()
 
     def test_docker_available_stub(self):
         tmp = Path(tempfile.mkdtemp())
@@ -353,6 +415,81 @@ class ChooseMethodUnitTest(unittest.TestCase):
             args = argparse.Namespace()
             self.assertEqual(self.install.choose_method(args, [], source=None), "node")
         self.assertIn("using install method node", stdout.getvalue())
+
+
+class VpsSpecUnitTest(unittest.TestCase):
+    """The spec table behind the Enter-key default (what fits, what does not)."""
+
+    def setUp(self):
+        self.install = load_installer()
+
+    def test_method_fits_and_shortfalls(self):
+        big = {"ram_mb": 8192, "disk_gb": 100, "cpus": 4}
+        for method in ("build", "prebuilt", "node"):
+            self.assertEqual(self.install.spec_shortfalls(method, big), [])
+            self.assertTrue(self.install.method_fits(method, big))
+        small = {"ram_mb": 512, "disk_gb": 2, "cpus": 1}
+        self.assertEqual(
+            self.install.spec_shortfalls("build", small),
+            ["RAM 512 MB < 3072 MB", "free disk 2 GB < 10 GB", "1 CPU < 2 CPU"],
+        )
+        self.assertFalse(self.install.method_fits("build", small))
+        self.assertFalse(self.install.method_fits("prebuilt", small))
+        # Node.js is the lightest option: a small-but-workable VPS fits it,
+        # even though both Docker methods are too heavy there.
+        modest = {"ram_mb": 1024, "disk_gb": 4, "cpus": 1}
+        self.assertTrue(self.install.method_fits("node", modest))
+        self.assertFalse(self.install.method_fits("prebuilt", modest))
+
+    def test_unknown_spec_readings_never_block(self):
+        unknown = {"ram_mb": None, "disk_gb": None, "cpus": None}
+        for method in ("build", "prebuilt", "node"):
+            self.assertTrue(self.install.method_fits(method, unknown))
+
+    def test_method_needs_names_the_minimums(self):
+        self.assertIn("≥3072 MB RAM", self.install.method_needs("build"))
+        self.assertIn("≥10 GB free disk", self.install.method_needs("build"))
+        self.assertNotIn("CPU", self.install.method_needs("prebuilt"))
+
+    def test_specs_summary_skips_failed_readings(self):
+        self.assertEqual(
+            self.install.specs_summary({"ram_mb": 512, "disk_gb": 4, "cpus": 1}),
+            "512 MB RAM · 1 CPU · 4 GB free disk",
+        )
+        self.assertEqual(
+            self.install.specs_summary({"ram_mb": 4034, "disk_gb": None, "cpus": None}),
+            "3.9 GB RAM",
+        )
+        self.assertEqual(self.install.specs_summary({}), "specs unknown")
+
+    def test_recommend_note_explains_both_outcomes(self):
+        big = {"ram_mb": 8192, "disk_gb": 100, "cpus": 4}
+        self.assertIn(
+            "fits this VPS", self.install.recommend_note("prebuilt", big)
+        )
+        small = {"ram_mb": 512, "disk_gb": 2, "cpus": 1}
+        note = self.install.recommend_note("node", small)
+        self.assertIn("below the Docker minimums", note)
+        self.assertIn("lighter Node.js install", note)
+        self.assertIn("Node.js itself is below its minimums", note)
+        ok_specs = {"ram_mb": 4096, "disk_gb": 50, "cpus": 2}
+        self.assertIn(
+            "Docker is unavailable", self.install.recommend_note("node", ok_specs)
+        )
+
+    def test_env_overrides_for_tests_and_unusual_hosts(self):
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"SUSHI_ASSUME_RAM_MB": "512", "SUSHI_ASSUME_DISK_GB": "3", "SUSHI_ASSUME_CPUS": "1"},
+        ):
+            self.assertEqual(self.install.read_ram_mb(), 512)
+            self.assertEqual(self.install.read_free_disk_gb(), 3)
+            self.assertEqual(self.install.read_cpu_count(), 1)
+        with unittest.mock.patch.dict(os.environ, {"SUSHI_ASSUME_RAM_MB": "not-a-number"}):
+            self.assertNotEqual(self.install.read_ram_mb(), "not-a-number")
+            self.assertTrue(
+                self.install.read_ram_mb() is None or self.install.read_ram_mb() > 0
+            )
 
 
 class ChoosePortUnitTest(unittest.TestCase):

@@ -3,7 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash
 #
-#   # The installer asks for the install method (prebuilt Docker is recommended),
+#   # The installer asks for the install method — the default is checked against
+#   # this VPS's specs (prebuilt Docker when the machine fits, Node.js otherwise),
 #   # the web UI port (default: 3000) and, optionally, a domain for HTTPS.
 #   # It prints the server's public IP link (http://<ip>:<port>) when it can
 #   # detect it, so you can open Sushi right away.
@@ -312,19 +313,136 @@ if [ "$(id -u)" -ne 0 ]; then
   if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else die "Run as root or install sudo."; fi
 fi
 
+# --------------------------------------------------------------- VPS specs ---
+# Minimum specs each install method needs to run comfortably: "RAM disk cpus".
+# Enter at the method prompt checks this VPS against the table and picks the
+# easiest method that fits, so a small machine never auto-selects a method
+# heavier than it can run. The Docker build (the heaviest) is never auto-picked
+# — only --build or choosing 2 selects it. SUSHI_ASSUME_RAM_MB /
+# SUSHI_ASSUME_DISK_GB / SUSHI_ASSUME_CPUS override detection for tests and
+# unusual hosts.
+method_min_spec() {
+  case "$1" in
+    build)    echo "3072 10 2" ;;
+    prebuilt) echo "1536 5 1" ;;
+    node)     echo "768 3 1" ;;
+    *)        echo "0 0 1" ;;
+  esac
+}
+
+# Total RAM in MB; empty when it cannot be read.
+vps_ram_mb() {
+  if [ -n "${SUSHI_ASSUME_RAM_MB:-}" ]; then printf '%s' "$SUSHI_ASSUME_RAM_MB"; return 0; fi
+  [ -r /proc/meminfo ] || return 0
+  awk '/^MemTotal:/ { printf "%d", $2 / 1024; exit }' /proc/meminfo
+}
+
+# Free GB on the filesystem that will hold $1 (nearest existing ancestor).
+vps_free_disk_gb() {
+  if [ -n "${SUSHI_ASSUME_DISK_GB:-}" ]; then printf '%s' "$SUSHI_ASSUME_DISK_GB"; return 0; fi
+  local probe="${1:-.}" parent=""
+  while [ ! -e "$probe" ]; do
+    parent="$(dirname "$probe")"
+    [ "$parent" != "$probe" ] || return 0
+    probe="$parent"
+  done
+  df -Pk "$probe" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1048576 }' || true
+}
+
+# Logical CPU count; empty when unknown.
+vps_cpus() {
+  if [ -n "${SUSHI_ASSUME_CPUS:-}" ]; then printf '%s' "$SUSHI_ASSUME_CPUS"; return 0; fi
+  nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true
+}
+
+vps_spec_summary() {
+  local ram disk cpus out=""
+  ram="$(vps_ram_mb)"; disk="$(vps_free_disk_gb "$INSTALL_DIR")"; cpus="$(vps_cpus)"
+  if [ -n "$ram" ]; then
+    if [ "$ram" -ge 1024 ]; then out="$(awk -v r="$ram" 'BEGIN { printf "%.1f GB RAM", r / 1024 }')"
+    else out="$ram MB RAM"; fi
+  fi
+  if [ -n "$cpus" ]; then
+    if [ "$cpus" -eq 1 ]; then out="${out:+$out · }1 CPU"
+    else out="${out:+$out · }$cpus CPUs"; fi
+  fi
+  [ -z "$disk" ] || out="${out:+$out · }$disk GB free disk"
+  printf '%s' "${out:-specs unknown}"
+}
+
+# spec_fits <method> — 0 when this VPS meets the method's minimum specs.
+# A reading that is empty never blocks: unknown is not the same as too small.
+spec_fits() {
+  local ram_min disk_min cpus_min ram disk cpus
+  read -r ram_min disk_min cpus_min <<<"$(method_min_spec "$1")"
+  ram="$(vps_ram_mb)"; disk="$(vps_free_disk_gb "$INSTALL_DIR")"; cpus="$(vps_cpus)"
+  if [ -n "$ram" ] && [ "$ram" -lt "$ram_min" ]; then return 1; fi
+  if [ -n "$disk" ] && [ "$disk" -lt "$disk_min" ]; then return 1; fi
+  if [ -n "$cpus" ] && [ "$cpus" -lt "$cpus_min" ]; then return 1; fi
+  return 0
+}
+
+# spec_shortfalls <method> — names the readings below the method's minimums.
+spec_shortfalls() {
+  local ram_min disk_min cpus_min ram disk cpus out=""
+  read -r ram_min disk_min cpus_min <<<"$(method_min_spec "$1")"
+  ram="$(vps_ram_mb)"; disk="$(vps_free_disk_gb "$INSTALL_DIR")"; cpus="$(vps_cpus)"
+  if [ -n "$ram" ] && [ "$ram" -lt "$ram_min" ]; then out="RAM ${ram} MB < ${ram_min} MB"; fi
+  if [ -n "$disk" ] && [ "$disk" -lt "$disk_min" ]; then out="${out:+$out, }free disk ${disk} GB < ${disk_min} GB"; fi
+  if [ -n "$cpus" ] && [ "$cpus" -lt "$cpus_min" ]; then out="${out:+$out, }$cpus CPU < $cpus_min CPU"; fi
+  printf '%s' "$out"
+}
+
+method_needs() {
+  local r d c
+  read -r r d c <<<"$(method_min_spec "$1")"
+  printf '≥%s MB RAM · ≥%s GB free disk' "$r" "$d"
+}
+
+# spec_note <method> — one line explaining the spec-checked default (Enter).
+spec_note() {
+  local summary short
+  summary="$(vps_spec_summary)"
+  if [ "$1" = "prebuilt" ]; then
+    echo "VPS check ($summary): the Docker prebuilt image fits this VPS."
+    return 0
+  fi
+  short="$(spec_shortfalls prebuilt)"
+  if [ -n "$short" ]; then
+    echo "VPS check ($summary): below the Docker minimums ($short); using the lighter Node.js install."
+  else
+    echo "VPS check ($summary): Docker is unavailable; using the Node.js install."
+  fi
+  short="$(spec_shortfalls node)"
+  if [ -n "$short" ]; then
+    echo "  Heads-up: Node.js itself is below its minimums ($short) — the install may struggle."
+  fi
+}
+
+# spec_warn <method> — warn when an explicit choice exceeds what this VPS can run.
+spec_warn() {
+  local short
+  short="$(spec_shortfalls "$1")"
+  [ -n "$short" ] || return 0
+  warn "$1: $short on this VPS (needs $(method_needs "$1")) — it may fail; press Enter at the prompt to auto-pick a method that fits."
+}
+
 # -------------------------------------------------------------- install method ---
 choose_method() {
   if [ -n "$FORCED_METHOD" ]; then MODE="$FORCED_METHOD"; return 0; fi
-  # Detection uses the current user's Docker access, falling back to
-  # non-interactive sudo (no password prompt). When Docker works, the
-  # fastest fit is the prebuilt image; otherwise Node.js.
+  # Docker access (the current user's, then non-interactive sudo with no
+  # password prompt) decides whether the prebuilt image is even an option.
   [ "$REINSTALL" -eq 0 ] || warn "Choose the same install method used previously; switching methods can leave another service running or change the data location."
-  local recommended="node"
+  local docker_ok=0
   if have docker && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    recommended="prebuilt"
+    docker_ok=1
   elif have docker && command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1 && sudo -n docker compose version >/dev/null 2>&1; then
-    recommended="prebuilt"
+    docker_ok=1
   fi
+  # Spec check: Enter defaults to the easiest method this VPS can run — never
+  # one heavier than its RAM/disk/CPU allow.
+  local recommended="node"
+  if [ "$docker_ok" -eq 1 ] && spec_fits "prebuilt"; then recommended="prebuilt"; fi
   local tty_input="" answer=""
   if [ -t 0 ]; then tty_input=/dev/stdin
   elif ( : </dev/tty ) 2>/dev/null; then tty_input=/dev/tty
@@ -338,13 +456,20 @@ choose_method() {
     printf 'Install method [%s] — enter a number or name:\n  1) Docker prebuilt image (recommended)\n  2) Docker build from source\n  3) Node.js install\nSelection: ' "$recommended" >&2
     IFS= read -r answer <"$tty_input" || die "Method selection cancelled."
     answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
-    if [ -z "$answer" ]; then MODE="$recommended"; return 0; fi
+    if [ -z "$answer" ]; then
+      # Enter: accept the spec-checked default and say why it fits.
+      MODE="$recommended"
+      spec_note "$MODE"
+      return 0
+    fi
     case "$answer" in
-      1|p|prebuilt|images|fastest) MODE="prebuilt"; return 0 ;;
-      2|b|build) MODE="build"; return 0 ;;
-      3|n|node|nodejs) MODE="node"; return 0 ;;
+      1|p|prebuilt|images|fastest) MODE="prebuilt" ;;
+      2|b|build) MODE="build" ;;
+      3|n|node|nodejs) MODE="node" ;;
+      *) warn "Choose 1 (prebuilt), 2 (build), or 3 (node)."; continue ;;
     esac
-    warn "Choose 1 (prebuilt), 2 (build), or 3 (node)."
+    spec_warn "$MODE"
+    return 0
   done
 }
 

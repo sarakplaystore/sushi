@@ -14,13 +14,15 @@ Sushi — one-click installer (Python 3.9+, no third-party packages).
 
 Without --port or a PORT environment variable, the installer asks for the web UI
 port before doing anything else. Likewise, without --docker / --prebuilt / --node
-it asks how to install — the recommendation is the fastest fit for this VPS (the
-pull-and-run prebuilt image when Docker works, Node.js otherwise). Both prompts
-read stdin when it is a terminal and fall back to the controlling terminal
-(/dev/tty) when the installer is piped or run over SSH — so `curl ... | bash` and
-remote sessions both work. In a fully unattended run (no terminal), the installer
-uses the default port and recommended method and prints a note explaining that
-the flags override both.
+it asks how to install — pressing Enter accepts a recommendation that is checked
+against this VPS's specs (RAM, CPUs, free disk, Docker): the pull-and-run
+prebuilt image when Docker works and the machine has the headroom for it, the
+lighter Node.js install otherwise (the Docker build from source is the heaviest
+option and is never auto-picked). Both prompts read stdin when it is a terminal
+and fall back to the controlling terminal (/dev/tty) when the installer is piped
+or run over SSH — so `curl ... | bash` and remote sessions both work. In a fully
+unattended run (no terminal), the installer uses the default port and the same
+spec-checked method and prints a note explaining that the flags override both.
 
 What it does, in order:
   1. Asks you for the web UI port (unless --port / PORT is given) and for the
@@ -241,9 +243,181 @@ def docker_available() -> bool:
     return True
 
 
-def recommended_method() -> str:
-    """Fastest fit for this VPS: the pulled prebuilt image when Docker works."""
-    return "prebuilt" if docker_available() else "node"
+# --------------------------------------------------------------------------- #
+# VPS spec detection — the default install method must fit this machine
+# --------------------------------------------------------------------------- #
+# Minimum specs each method needs to run comfortably: (RAM MB, free disk GB,
+# CPUs). When the default is accepted — Enter at the method prompt, or no
+# terminal at all — the installer checks this VPS against the table and falls
+# back to the lightest method that fits, so a small machine never auto-selects
+# something heavier than it can run. "build" (`docker compose build` running
+# `next build` inside the container) is the heaviest option and is never
+# auto-picked; only --docker or choosing 2 selects it. SUSHI_ASSUME_RAM_MB /
+# SUSHI_ASSUME_DISK_GB / SUSHI_ASSUME_CPUS override the detection for tests and
+# unusual hosts.
+METHOD_SPECS = {
+    # method: (min RAM MB, min free disk GB, min CPUs)
+    "build": (3072, 10, 2),
+    "prebuilt": (1536, 5, 1),
+    "node": (768, 3, 1),
+}
+
+
+def _assumed_spec(name: str) -> int | None:
+    """SUSHI_ASSUME_* override for one spec reading (tests / unusual hosts)."""
+    raw = (os.environ.get(name) or "").strip()
+    return int(raw) if raw.isdigit() else None
+
+
+def read_ram_mb() -> int | None:
+    """Total RAM in MB from /proc/meminfo; None when it cannot be read."""
+    override = _assumed_spec("SUSHI_ASSUME_RAM_MB")
+    if override is not None:
+        return override
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def read_free_disk_gb(path: str | None = None) -> int | None:
+    """Free GB on the filesystem that will hold `path`.
+
+    Probes the nearest existing ancestor, so an install directory that does not
+    exist yet still reports the right filesystem. None when unreadable.
+    """
+    override = _assumed_spec("SUSHI_ASSUME_DISK_GB")
+    if override is not None:
+        return override
+    probe = os.path.abspath(os.path.expanduser(path or os.curdir))
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        return shutil.disk_usage(probe).free // (1024 ** 3)
+    except OSError:
+        return None
+
+
+def read_cpu_count() -> int | None:
+    """Logical CPU count; None when the platform does not report one."""
+    override = _assumed_spec("SUSHI_ASSUME_CPUS")
+    if override is not None:
+        return override
+    try:
+        return os.cpu_count()
+    except NotImplementedError:
+        return None
+
+
+def vps_specs(path: str | None = None) -> dict:
+    """Detected VPS specs: total RAM (MB), free install disk (GB), CPUs.
+
+    A reading that fails stays None and never blocks a method (see
+    spec_shortfalls): unknown is not the same as too small.
+    """
+    return {
+        "ram_mb": read_ram_mb(),
+        "disk_gb": read_free_disk_gb(path),
+        "cpus": read_cpu_count(),
+    }
+
+
+def specs_summary(specs: dict) -> str:
+    """Human-readable detected specs, skipping readings that failed."""
+    parts = []
+    ram = specs.get("ram_mb")
+    if ram is not None:
+        parts.append(f"{ram / 1024:.1f} GB RAM" if ram >= 1024 else f"{ram} MB RAM")
+    cpus = specs.get("cpus")
+    if cpus is not None:
+        parts.append(f"{cpus} CPU" if cpus == 1 else f"{cpus} CPUs")
+    disk = specs.get("disk_gb")
+    if disk is not None:
+        parts.append(f"{disk} GB free disk")
+    return " · ".join(parts) if parts else "specs unknown"
+
+
+def spec_shortfalls(method: str, specs: dict) -> list[str]:
+    """Spec readings below the method's minimums (empty when it fits)."""
+    min_ram, min_disk, min_cpus = METHOD_SPECS[method]
+    short = []
+    ram = specs.get("ram_mb")
+    if ram is not None and ram < min_ram:
+        short.append(f"RAM {ram} MB < {min_ram} MB")
+    disk = specs.get("disk_gb")
+    if disk is not None and disk < min_disk:
+        short.append(f"free disk {disk} GB < {min_disk} GB")
+    cpus = specs.get("cpus")
+    if cpus is not None and cpus < min_cpus:
+        short.append(f"{cpus} CPU < {min_cpus} CPU")
+    return short
+
+
+def method_needs(method: str) -> str:
+    """The method's minimum specs as a short human-readable string."""
+    min_ram, min_disk, min_cpus = METHOD_SPECS[method]
+    needs = f"≥{min_ram} MB RAM · ≥{min_disk} GB free disk"
+    if min_cpus > 1:
+        needs += f" · ≥{min_cpus} CPUs"
+    return needs
+
+
+def method_fits(method: str, specs: dict) -> bool:
+    """True when this VPS meets the method's minimum specs."""
+    return not spec_shortfalls(method, specs)
+
+
+def recommend_note(method: str, specs: dict) -> str:
+    """One line explaining the spec-checked default, printed after Enter."""
+    summary = specs_summary(specs)
+    if method == "prebuilt":
+        return f"VPS check ({summary}): the Docker prebuilt image fits this VPS."
+    short = spec_shortfalls("prebuilt", specs)
+    if short:
+        note = (
+            f"VPS check ({summary}): below the Docker minimums "
+            f"({', '.join(short)}); using the lighter Node.js install."
+        )
+    else:
+        note = f"VPS check ({summary}): Docker is unavailable; using the Node.js install."
+    node_short = spec_shortfalls("node", specs)
+    if node_short:
+        note += (
+            f" Heads-up: Node.js itself is below its minimums "
+            f"({', '.join(node_short)}) — the install may struggle."
+        )
+    return note
+
+
+def warn_if_over_specs(method: str, specs: dict) -> None:
+    """Warn when an explicitly chosen method exceeds what this VPS can run."""
+    short = spec_shortfalls(method, specs)
+    if not short:
+        return
+    warn(
+        f"{method}: {', '.join(short)} on this VPS (needs {method_needs(method)}) "
+        "— it may fail; press Enter at the prompt to auto-pick a method that fits."
+    )
+
+
+def recommended_method(path: str | None = None) -> str:
+    """The easiest method this VPS can run within its specs.
+
+    The prebuilt image is fastest when Docker works *and* the machine has the
+    RAM/disk/CPU headroom for it; otherwise the lightest Node.js install. The
+    Docker build from source is the heaviest option and is never auto-picked —
+    pass --docker (or choose 2) to force it.
+    """
+    if docker_available() and method_fits("prebuilt", vps_specs(path)):
+        return "prebuilt"
+    return "node"
 
 
 def require_docker() -> None:
@@ -609,15 +783,23 @@ def explicit_method(argv: list[str]) -> str | None:
 def choose_method(args: argparse.Namespace, argv: list[str], source=None) -> str:
     """Pick the install method.
 
-    --docker / --prebuilt / --node win outright; otherwise ask interactively
-    (the recommendation is the fastest fit for this VPS). No terminal → use the
-    recommendation with a printed note, so unattended installs never block.
+    --docker / --prebuilt / --node win outright; otherwise ask interactively.
+    The bracketed default — and the answer when the user just presses Enter —
+    comes from recommended_method(): a spec check of this VPS (RAM, CPUs, free
+    disk, Docker), so Enter never selects a method heavier than the machine can
+    run. An explicit choice that exceeds the specs still wins, with a warning.
+    No terminal → use the recommendation with a printed note, so unattended
+    installs never block.
     """
     explicit = explicit_method(argv)
     if explicit:
         return explicit
 
-    recommended = recommended_method()
+    target = getattr(args, "dir", None)
+    if target is not None:
+        target = os.path.abspath(os.path.expanduser(str(target)))
+    specs = vps_specs(target)
+    recommended = recommended_method(target)
 
     tty = ConsoleInput(source)
     if not tty.available():
@@ -647,11 +829,16 @@ def choose_method(args: argparse.Namespace, argv: list[str], source=None) -> str
                 fail("Method selection cancelled.")
             answer = answer.strip().lower()
             if not answer:
+                # Enter: accept the spec-checked default and say why it fits.
+                print(recommend_note(recommended, specs))
                 return recommended
             if answer in method_numbers:
-                return method_numbers[answer]
+                chosen = method_numbers[answer]
+                warn_if_over_specs(chosen, specs)
+                return chosen
             for method, aliases in METHOD_ALIASES.items():
                 if answer in aliases:
+                    warn_if_over_specs(method, specs)
                     return method
             warn("Choose 1 (prebuilt), 2 (build), or 3 (node).")
     finally:

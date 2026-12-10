@@ -464,7 +464,10 @@ for Sushi's Web UI, SSH, SFTP and guacd for RDP on a Linux server.
 The installer shows a numbered **install method** menu: **1** prebuilt Docker
 image (recommended, fastest — it pulls the published image instead of compiling),
 **2** source-built Docker Compose, or **3** Node.js without Docker. Type a number
-or method name; Enter accepts the recommendation. It also asks for the **web UI
+or method name; Enter accepts the recommendation, which is checked against the
+VPS's specs (RAM, CPUs, free disk, Docker) — a small machine gets the lighter
+Node.js install instead of a too-heavy Docker option, and the source build is
+never auto-selected. It also asks for the **web UI
 port**, defaulting to `3000`; choose an unused
 port from 1–65535. The app listens on that host port and uses port 3000 inside the
 container. It will print the URL after the health check. The choice is saved in
@@ -563,7 +566,7 @@ Docker is the primary setup; the other deployment methods remain available:
 
 | You have | Run this | Notes |
 | --- | --- | --- |
-| **Docker, prebuilt image** (recommended, fastest) | `curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh \| bash` | Asks for the install method — prebuilt is the default (pulls the published image instead of compiling). Installs Docker if missing, starts Sushi + guacd, waits for health, prints the URL. Debian/Ubuntu, Rocky/Alma, Fedora, Arch, Alpine |
+| **Docker, prebuilt image** (recommended, fastest) | `curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh \| bash` | Asks for the install method — the default is checked against the VPS's specs (prebuilt image when the machine has the RAM/disk for it, the lighter Node.js install otherwise; Enter accepts it). Installs Docker if missing, starts Sushi + guacd, waits for health, prints the URL. Debian/Ubuntu, Rocky/Alma, Fedora, Arch, Alpine |
 | **Docker, source build** | `curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh \| bash -s -- --build` | Same, but compiles from source with `docker compose up -d --build` |
 | **Docker, prebuilt image** (fastest, no compile) | `docker run -d --name sushi -p 3000:3000 -v sushi-data:/app/data --restart unless-stopped ghcr.io/sarakplaystore/sushi:latest` | Pulls a multi-arch image (~1 min). Needs a separate `guacd` only if you want *live* RDP |
 | **Docker Compose, no clone** | `curl -fsSLO https://raw.githubusercontent.com/sarakplaystore/sushi/main/docker-compose.prebuilt.yml && docker compose -f docker-compose.prebuilt.yml up -d` | Sushi **+ guacd** from the published image |

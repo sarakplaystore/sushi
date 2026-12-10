@@ -49,6 +49,11 @@ assert.match(py, /SUSHI_PUBLIC_IP/, "lets SUSHI_PUBLIC_IP override the detected 
 assert.match(py, /Local:/, "shows localhost as the local check beside the public link");
 assert.match(py, /Install method/, "prompts for the install method");
 assert.match(py, /prebuilt/, "recommends the fastest prebuilt image when Docker works");
+// Pressing Enter accepts a default that was checked against the VPS's specs,
+// so a small machine never auto-selects a method heavier than it can run.
+assert.match(py, /METHOD_SPECS/, "install.py tables the minimum specs per method");
+assert.match(py, /method_fits\("prebuilt", vps_specs\(path\)\)/, "install.py only defaults to prebuilt when the VPS fits");
+assert.match(py, /recommend_note\(recommended, specs\)/, "install.py explains the spec-checked default after Enter");
 assert.match(py, /Start Sushi|installer/i, "has a user-facing banner");
 assert.match(py, /DISCLAIMER\.md/, "points at the disclaimer");
 // Helps, rather than failing silently, when Node is missing.
@@ -83,6 +88,12 @@ assert.match(sh, /--port|--https|--prebuilt|--node/, "documents its flags");
 assert.match(sh, /--build/, "supports the build-from-source path");
 assert.match(sh, /Install method/, "prompts for the install method");
 assert.match(sh, /prebuilt/, "recommends the prebuilt image when Docker works");
+// Enter → spec-checked default (same rule as install.py): never a method
+// heavier than this VPS's RAM/disk/CPU allow.
+assert.match(sh, /method_min_spec/, "install-vps.sh tables the minimum specs per method");
+assert.match(sh, /spec_fits "prebuilt"/, "install-vps.sh only defaults to prebuilt when the VPS fits");
+assert.match(sh, /spec_note "\$MODE"/, "install-vps.sh explains the spec-checked default after Enter");
+assert.match(sh, /spec_warn "\$MODE"/, "install-vps.sh warns when an explicit choice exceeds the specs");
 assert.match(sh, /detect_public_ip/, "detects the server's public IPv4 for the summary link");
 assert.match(sh, /Domain for HTTPS \(optional/, "offers an optional domain prompt");
 assert.match(sh, /--no-domain/, "can skip the domain prompt");

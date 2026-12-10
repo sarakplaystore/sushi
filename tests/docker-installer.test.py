@@ -157,6 +157,42 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         self.assertIn("127.0.0.1:8088/api/system/capabilities", self.log.read_text())
         self.assertEqual((self.target / ".env").stat().st_mode & 0o777, 0o600)
 
+    def test_method_enter_accepts_the_spec_checked_default_that_fits(self):
+        # Enter → the VPS spec check picked the prebuilt image and says so.
+        code, output = self.run_piped_tty(["", ""], "--port", "8088")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Install method [prebuilt]", output)
+        self.assertIn("VPS check", output)
+        self.assertIn("fits this VPS", output)
+        self.assertIn("docker PORT=8088 compose -f docker-compose.prebuilt.yml up -d",
+                      self.log.read_text())
+
+    def test_method_enter_falls_back_to_node_install_on_a_small_vps(self):
+        # Docker works, but a 512 MB VPS is below the prebuilt minimums:
+        # Enter must pick the lighter Node.js install instead of starving it.
+        self.fake("npm", "exit 1")  # fail fast instead of a real npm ci
+        code, output = self.run_piped_tty(
+            ["", ""], "--port", "8088",
+            env={**self.env, "SUSHI_ASSUME_RAM_MB": "512"},
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("Install method [node]", output)
+        self.assertIn("VPS check", output)
+        self.assertIn("below the Docker minimums", output)
+        self.assertIn("Dependency installation failed", output)  # reached the node path
+
+    def test_explicit_heavy_choice_warns_but_runs_on_a_small_vps(self):
+        # Typing 2 (build) on a tiny VPS still works — with a warning first.
+        code, output = self.run_piped_tty(
+            ["2", ""], "--port", "8088",
+            env={**self.env, "SUSHI_ASSUME_RAM_MB": "512"},
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("Install method [node]", output)  # default already fell back
+        self.assertIn("≥3072 MB RAM", output)
+        self.assertIn("it may fail", output)
+        self.assertIn("docker PORT=8088 compose up -d --build", self.log.read_text())
+
     def test_summary_shows_the_detected_public_ip_link(self):
         result = self.run_installer("--port", "4321", "--build",
                                     env={**self.env, "TEST_CURL_IP": "203.0.113.7"})

@@ -1,7 +1,7 @@
 import net from "node:net";
 import tls from "node:tls";
 import type { RdpProbeResult } from "@/types/connection";
-import { validateTargetHost } from "./security";
+import { resolveTargetHost } from "./security";
 
 const PROTOCOL_RDP = 0x00000000;
 const PROTOCOL_SSL = 0x00000001;
@@ -57,14 +57,36 @@ export async function probeRdpServer(
   port = 3389,
   timeoutMs = 8000
 ): Promise<RdpProbeResult> {
-  await validateTargetHost(host, port);
+  const resolved = await resolveTargetHost(host, port, {
+    timeoutMs: Math.min(4000, timeoutMs),
+  });
 
-  const trimmedHost = host.trim();
+  const normalizedHost = resolved.host;
   const startedAt = Date.now();
+
+  if (!resolved.isIp && resolved.addresses.length === 0) {
+    return {
+      ok: false,
+      reachable: false,
+      latencyMs: Date.now() - startedAt,
+      host: normalizedHost,
+      port,
+      supportedProtocols: [],
+      nlaRequired: false,
+      tlsSupported: false,
+      error: `Could not resolve hostname "${normalizedHost}" (DNS lookup failed).`,
+    };
+  }
 
   return new Promise<RdpProbeResult>((resolve) => {
     let settled = false;
-    const socket = new net.Socket();
+    const socket = net.createConnection({
+      host: normalizedHost,
+      port,
+      lookup: resolved.lookup,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 1000,
+    });
 
     const finish = (result: RdpProbeResult) => {
       if (settled) return;
@@ -80,12 +102,12 @@ export async function probeRdpServer(
         ok: false,
         reachable: false,
         latencyMs: Date.now() - startedAt,
-        host: trimmedHost,
+        host: normalizedHost,
         port,
         supportedProtocols: [],
         nlaRequired: false,
         tlsSupported: false,
-        error: `Connection to ${trimmedHost}:${port} timed out after ${Math.round(timeoutMs / 1000)}s.`,
+        error: `Connection to ${normalizedHost}:${port} timed out after ${Math.round(timeoutMs / 1000)}s.`,
       });
     });
 
@@ -94,12 +116,12 @@ export async function probeRdpServer(
         ok: false,
         reachable: false,
         latencyMs: Date.now() - startedAt,
-        host: trimmedHost,
+        host: normalizedHost,
         port,
         supportedProtocols: [],
         nlaRequired: false,
         tlsSupported: false,
-        error: err.message || `Unable to reach ${trimmedHost}:${port}.`,
+        error: err.message || `Unable to reach ${normalizedHost}:${port}.`,
       });
     });
 
@@ -126,7 +148,7 @@ export async function probeRdpServer(
           ok: false,
           reachable: true,
           latencyMs,
-          host: trimmedHost,
+          host: normalizedHost,
           port,
           supportedProtocols: [],
           nlaRequired: false,
@@ -180,13 +202,17 @@ export async function probeRdpServer(
 
       // Remove data listener before optional TLS upgrade
       socket.removeAllListeners("data");
+      socket.pause();
+      if (recvBuf.length > tpktLen) {
+        socket.unshift(recvBuf.subarray(tpktLen));
+      }
 
       if (tlsSupported && !failureCode) {
         try {
           const tlsSocket = tls.connect(
             {
               socket,
-              servername: net.isIP(trimmedHost) ? undefined : trimmedHost,
+              servername: resolved.isIp ? undefined : normalizedHost,
               rejectUnauthorized: false,
             },
             () => {
@@ -217,7 +243,7 @@ export async function probeRdpServer(
                 ok: true,
                 reachable: true,
                 latencyMs,
-                host: trimmedHost,
+                host: normalizedHost,
                 port,
                 negotiatedProtocol: describeProtocol(selectedProto),
                 supportedProtocols,
@@ -234,7 +260,7 @@ export async function probeRdpServer(
               ok: true,
               reachable: true,
               latencyMs,
-              host: trimmedHost,
+              host: normalizedHost,
               port,
               negotiatedProtocol: describeProtocol(selectedProto),
               supportedProtocols,
@@ -249,7 +275,7 @@ export async function probeRdpServer(
               ok: true,
               reachable: true,
               latencyMs,
-              host: trimmedHost,
+              host: normalizedHost,
               port,
               negotiatedProtocol: describeProtocol(selectedProto),
               supportedProtocols,
@@ -267,7 +293,7 @@ export async function probeRdpServer(
         ok: !failureCode || failureCode === "SSL_NOT_ALLOWED_BY_SERVER",
         reachable: true,
         latencyMs,
-        host: trimmedHost,
+        host: normalizedHost,
         port,
         negotiatedProtocol: failureCode
           ? `Negotiation notice: ${failureCode}`
@@ -281,7 +307,5 @@ export async function probeRdpServer(
         failureCode,
       });
     });
-
-    socket.connect(port, trimmedHost);
   });
 }

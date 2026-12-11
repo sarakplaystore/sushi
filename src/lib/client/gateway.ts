@@ -210,20 +210,21 @@ export function parseQuickConnectInput(input: string): ParsedQuickTarget | null 
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // URI form: ssh://, sftp://, rdp://
-  const uriMatch = /^(ssh|sftp|rdp):\/\/(?:([^@/\s]+)@)?([^:/\s]+)(?::(\d+))?(\/.*)?$/i.exec(
+  // URI form: ssh://, sftp://, rdp:// (supports bracketed IPv6 e.g. ssh://root@[2001:db8::1]:2222)
+  const uriMatch = /^(ssh|sftp|rdp):\/\/(?:([^@/\s]+)@)?(?:\[([^\]]+)\]|([^:/\s]+))(?::(\d+))?(\/.*)?$/i.exec(
     trimmed
   );
   if (uriMatch) {
     const protocol = uriMatch[1].toLowerCase() as ProtocolType;
     const defaultPort = protocol === "rdp" ? 3389 : 22;
     const defaultUser = protocol === "rdp" ? "Administrator" : "root";
+    const host = uriMatch[3] ? uriMatch[3] : (uriMatch[4] || "").replace(/\.+$/, "");
     return {
       protocol,
       username: decodeURIComponent(uriMatch[2] || defaultUser),
-      host: uriMatch[3],
-      port: uriMatch[4] ? Number(uriMatch[4]) : defaultPort,
-      initialPath: uriMatch[5] || undefined,
+      host,
+      port: uriMatch[5] ? Number(uriMatch[5]) : defaultPort,
+      initialPath: uriMatch[6] || undefined,
     };
   }
 
@@ -252,17 +253,18 @@ export function parseQuickConnectInput(input: string): ParsedQuickTarget | null 
   const target = tokens[0] || "";
   if (!target) return null;
 
-  const userHostMatch = /^(?:([^@\s]+)@)?([^:/\s]+)(?::(\d+))?(?::(\/.*))?$/.exec(target);
+  const userHostMatch = /^(?:([^@\s]+)@)?(?:\[([^\]]+)\]|([^:/\s]+))(?::(\d+))?(?::(\/.*))?$/.exec(target);
   if (!userHostMatch) return null;
 
   const defaultPort = protocol === "rdp" ? 3389 : 22;
   const defaultUser = protocol === "rdp" ? "Administrator" : "root";
+  const host = userHostMatch[2] ? userHostMatch[2] : (userHostMatch[3] || "").replace(/\.+$/, "");
 
   return {
     protocol,
     username: userHostMatch[1] || defaultUser,
-    host: userHostMatch[2],
-    port: explicitPort || (userHostMatch[3] ? Number(userHostMatch[3]) : defaultPort),
-    initialPath: userHostMatch[4] || undefined,
+    host,
+    port: explicitPort || (userHostMatch[4] ? Number(userHostMatch[4]) : defaultPort),
+    initialPath: userHostMatch[5] || undefined,
   };
 }

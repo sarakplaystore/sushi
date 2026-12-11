@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import net from "node:net";
 import type { WebSocket } from "ws";
 import type { ConnectionCredentials } from "@/types/connection";
-import { validateTargetHost } from "./security";
+import { resolveTargetHost } from "./security";
 import { buildRdpParams, normalizeTimezone } from "./rdp-params";
 
 export function getGuacdConfig(): { host: string; port: number } {
@@ -11,10 +11,15 @@ export function getGuacdConfig(): { host: string; port: number } {
   return { host, port };
 }
 
-export async function checkGuacdAvailable(timeoutMs = 350): Promise<boolean> {
+export async function checkGuacdAvailable(timeoutMs = 1000): Promise<boolean> {
   const { host, port } = getGuacdConfig();
   return new Promise<boolean>((resolve) => {
-    const socket = new net.Socket();
+    const socket = net.createConnection({
+      host,
+      port,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: Math.min(500, timeoutMs),
+    });
     let settled = false;
     const done = (ok: boolean) => {
       if (settled) return;
@@ -27,7 +32,6 @@ export async function checkGuacdAvailable(timeoutMs = 350): Promise<boolean> {
     socket.on("connect", () => done(true));
     socket.on("timeout", () => done(false));
     socket.on("error", () => done(false));
-    socket.connect(port, host);
   });
 }
 
@@ -163,10 +167,10 @@ export async function bridgeRdpToGuacd(
   creds: ConnectionCredentials
 ): Promise<void> {
   const rdpPort = Number(creds.port || 3389);
-  await validateTargetHost(creds.host, rdpPort);
+  const resolvedTarget = await resolveTargetHost(creds.host, rdpPort);
 
   const { host: guacdHost, port: guacdPort } = getGuacdConfig();
-  const rdpParams = buildRdpParams(creds);
+  const rdpParams = buildRdpParams({ ...creds, host: resolvedTarget.host });
   const width = Number(rdpParams.width);
   const height = Number(rdpParams.height);
   const dpi = Number(rdpParams.dpi);
@@ -330,5 +334,10 @@ export async function bridgeRdpToGuacd(
     cleanup(0);
   });
 
-  guacdSocket.connect(guacdPort, guacdHost);
+  guacdSocket.connect({
+    host: guacdHost,
+    port: guacdPort,
+    autoSelectFamily: true,
+    autoSelectFamilyAttemptTimeout: 1000,
+  });
 }

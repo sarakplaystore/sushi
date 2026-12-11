@@ -132,10 +132,47 @@ export interface IronRdpErrorDiagnosis {
 export function formatRdpDestination(host: string, port: number): string {
   const trimmed = host.trim();
   const safePort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 3389;
-  if (trimmed.includes(":") && !trimmed.startsWith("[")) {
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return `${trimmed}:${safePort}`;
+  }
+  if (trimmed.includes(":")) {
     return `[${trimmed}]:${safePort}`;
   }
-  return `${trimmed}:${safePort}`;
+  const cleanHost = trimmed.replace(/\.+$/, "");
+  return `${cleanHost}:${safePort}`;
+}
+
+/**
+ * Returns true when an IronRDP error came from failing to connect to the
+ * WebSocket/RDCleanPath proxy itself (rather than a target RDP error like
+ * ECONNREFUSED, ETIMEDOUT, auth failure, or TLS rejection), so the caller can
+ * fall back from `/ws/rdp-cleanpath` to serverless HTTP `/api/rdp/stream`.
+ */
+export function isRdpProxyTransportError(err: unknown): boolean {
+  if (err && typeof err === "object" && "kind" in err && typeof (err as { kind?: unknown }).kind === "function") {
+    try {
+      const ironErr = err as {
+        kind: () => number;
+        backtrace?: () => string;
+        rdcleanpathDetails?: () => {
+          httpStatusCode?: number;
+          wsaErrorCode?: number;
+          tlsAlertCode?: number;
+        };
+      };
+      const kind = ironErr.kind();
+      const details = ironErr.rdcleanpathDetails ? ironErr.rdcleanpathDetails() : undefined;
+      if (details) return false;
+      // Kind 5 = ProxyConnect in ironrdp-wasm
+      if (kind === 5) return true;
+      const bt = ironErr.backtrace ? ironErr.backtrace() : "";
+      return /websocket|proxy/i.test(bt);
+    } catch {
+      return false;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /websocket|ws:\/\/|wss:\/\/|proxy/i.test(msg);
 }
 
 export function clampEvenDesktopSize(

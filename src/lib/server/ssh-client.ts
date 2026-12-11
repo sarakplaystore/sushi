@@ -8,7 +8,7 @@ import type {
   SshTestResult,
 } from "@/types/connection";
 import net from "node:net";
-import { isPrivateIp, validateTargetHost } from "./security";
+import { isNonPublicIp, isPrivateIp, resolveTargetHost } from "./security";
 import { SYSINFO_SCRIPT, parseSysinfo } from "./sysinfo";
 import { normalizePrivateKeyForSsh } from "./ssh-key-utils";
 import {
@@ -71,8 +71,9 @@ export function formatPermissions(mode: number): {
 const RUNNING_ON_VERCEL = process.env.VERCEL === "1";
 
 /** Private, link-local, CGNAT/Tailscale (100.64/10) or LAN-only hostnames. */
-function isNonPublicHost(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+function isNonPublicHost(host: string, resolvedPrivate = false): boolean {
+  if (resolvedPrivate) return true;
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (
     h === "localhost" ||
     /\.(local|lan|internal|home\.arpa|localdomain)$/.test(h)
@@ -80,17 +81,17 @@ function isNonPublicHost(host: string): boolean {
     return true;
   }
   if (net.isIP(h)) {
-    if (isPrivateIp(h)) return true;
-    if (net.isIPv4(h)) {
-      const [a, b] = h.split(".").map(Number);
-      if (a === 100 && b >= 64 && b <= 127) return true;
-    }
+    if (isPrivateIp(h) || isNonPublicIp(h)) return true;
   }
   return false;
 }
 
-function reachabilityHint(host: string, onVercel: boolean): string {
-  if (onVercel && isNonPublicHost(host)) {
+function reachabilityHint(
+  host: string,
+  onVercel: boolean,
+  resolvedPrivate = false
+): string {
+  if (onVercel && isNonPublicHost(host, resolvedPrivate)) {
     return ` ${host} is a private / LAN / Tailscale address, which Sushi on Vercel cannot reach. Run Sushi on that network (VPS / Docker install) or attach a VPS gateway that can reach it.`;
   }
   if (onVercel) {
@@ -105,6 +106,7 @@ function reachabilityHint(host: string, onVercel: boolean): string {
  */
 export interface DescribeSshErrorOptions {
   onVercel?: boolean;
+  resolvedPrivate?: boolean;
 }
 
 /**
@@ -116,6 +118,7 @@ export function describeSshError(
   options: DescribeSshErrorOptions = {}
 ): string {
   const onVercel = options.onVercel ?? RUNNING_ON_VERCEL;
+  const resolvedPrivate = options.resolvedPrivate ?? false;
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const code = String((err as NodeJS.ErrnoException | undefined)?.code ?? "");
   const probe = `${code} ${raw}`;
@@ -126,7 +129,7 @@ export function describeSshError(
   }
   if (/ENOTFOUND|EAI_AGAIN|EAI_NODATA|EAI_NONAME/.test(probe)) {
     return `Could not resolve the hostname "${target.host}" (DNS lookup failed).${
-      onVercel && isNonPublicHost(target.host)
+      onVercel && isNonPublicHost(target.host, resolvedPrivate)
         ? " Local network hostnames can't be resolved from Vercel."
         : ""
     }`;
@@ -134,7 +137,8 @@ export function describeSshError(
   if (/ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|timed out|waiting for handshake/i.test(probe)) {
     return `Could not reach ${where} (connection timed out).${reachabilityHint(
       target.host,
-      onVercel
+      onVercel,
+      resolvedPrivate
     )}`;
   }
   if (/ECONNRESET|EPIPE|socket hang up/i.test(probe)) {
@@ -160,10 +164,35 @@ export async function connectSsh(
   timeoutMs = 15000
 ): Promise<ConnectedSshSession> {
   const port = Number(creds.port || 22);
-  await validateTargetHost(creds.host, port);
+  const resolved = await resolveTargetHost(creds.host, port, {
+    timeoutMs: Math.min(4000, Math.max(1500, Math.floor(timeoutMs / 2))),
+  });
 
   if (!creds.username?.trim()) {
     throw new Error("SSH username is required.");
+  }
+
+  const target = {
+    host: resolved.host,
+    port,
+    username: creds.username.trim(),
+    authMethod: creds.authMethod,
+  };
+  const errOpts: DescribeSshErrorOptions = {
+    resolvedPrivate: resolved.hasPrivateIp,
+  };
+
+  if (!resolved.isIp && resolved.addresses.length === 0) {
+    throw new Error(
+      describeSshError(
+        resolved.dnsError ??
+          Object.assign(new Error(`getaddrinfo ENOTFOUND ${resolved.host}`), {
+            code: "ENOTFOUND",
+          }),
+        target,
+        errOpts
+      )
+    );
   }
 
   return new Promise<ConnectedSshSession>((resolve, reject) => {
@@ -171,23 +200,19 @@ export async function connectSsh(
     let settled = false;
     let fingerprint: string | undefined;
     let serverBanner: string | undefined;
-
-    const target = {
-      host: creds.host.trim(),
-      port,
-      username: creds.username.trim(),
-      authMethod: creds.authMethod,
-    };
+    let sock: net.Socket | null = null;
 
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
         client.destroy();
+        sock?.destroy();
         reject(
           new Error(
             describeSshError(
               new Error(`SSH connection timed out after ${Math.round(timeoutMs / 1000)}s.`),
-              target
+              target,
+              errOpts
             )
           )
         );
@@ -224,11 +249,12 @@ export async function connectSsh(
       settled = true;
       clearTimeout(timer);
       client.destroy();
-      reject(new Error(describeSshError(err, target)));
+      sock?.destroy();
+      reject(new Error(describeSshError(err, target, errOpts)));
     });
 
     const config: ConnectConfig = {
-      host: creds.host.trim(),
+      host: resolved.host,
       port,
       username: creds.username.trim(),
       readyTimeout: timeoutMs,
@@ -278,6 +304,15 @@ export async function connectSsh(
     }
 
     try {
+      sock = net.createConnection({
+        host: resolved.host,
+        port,
+        lookup: resolved.lookup,
+        autoSelectFamily: true,
+        autoSelectFamilyAttemptTimeout: 1000,
+      });
+      sock.setNoDelay(true);
+      config.sock = sock;
       client.connect(config);
       // SSH traffic is small and latency-sensitive (a keystroke, a channel request).
       // With Nagle on, each write waits for the previous one to be acknowledged and
@@ -287,11 +322,13 @@ export async function connectSsh(
     } catch (err) {
       clearTimeout(timer);
       settled = true;
+      sock?.destroy();
       reject(
         new Error(
           describeSshError(
             err instanceof Error ? err : new Error("Failed to initiate SSH connection."),
-            target
+            target,
+            errOpts
           )
         )
       );

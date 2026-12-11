@@ -50,7 +50,7 @@ async function bootstrap() {
 
       if (url.pathname === "/health" || url.pathname === "/api/system/capabilities") {
         const guacdCfg = getGuacdConfig();
-        const guacdOk = await checkGuacdAvailable(350);
+        const guacdOk = await checkGuacdAvailable(1000);
         const body = JSON.stringify({
           mode: "gateway",
           websocketSsh: true,

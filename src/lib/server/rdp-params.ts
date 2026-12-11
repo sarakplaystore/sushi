@@ -124,6 +124,14 @@ export function sanitizeDriveSegment(raw: string | undefined, fallback = "defaul
   return cleaned || fallback;
 }
 
+function normalizeRdpHostname(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed.replace(/\.+$/, "");
+}
+
 export function buildRdpParams(creds: ConnectionCredentials): Record<string, string> {
   const performance = normalizeRdpPerformance(creds.rdpPerformance);
   const width = clamp(Number(creds.width || 1280), RDP_SIZE_LIMITS.minWidth, RDP_SIZE_LIMITS.maxWidth);
@@ -135,10 +143,11 @@ export function buildRdpParams(creds: ConnectionCredentials): Record<string, str
   const audio = creds.rdpAudio !== false;
   const readOnly = creds.rdpReadOnly === true;
   const drive = creds.rdpDrive !== false;
-  const clientName = normalizeClientName(creds.rdpClientName, creds.host || "");
+  const normalizedHost = normalizeRdpHostname(creds.host || "");
+  const clientName = normalizeClientName(creds.rdpClientName, normalizedHost);
 
   const params: Record<string, string> = {
-    hostname: (creds.host || "").trim(),
+    hostname: normalizedHost,
     port: String(clamp(Number(creds.port || 3389), 1, 65535)),
     username: (creds.username || "").trim(),
     password: creds.password || "",

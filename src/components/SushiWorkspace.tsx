@@ -1640,7 +1640,7 @@ export function SushiWorkspace() {
       const saved = hosts.find(
         (h) =>
           h.protocol === run.profile.protocol &&
-          h.host === run.profile.host &&
+          h.host.trim().toLowerCase() === run.profile.host.trim().toLowerCase() &&
           Number(h.port) === Number(run.profile.port) &&
           h.username === run.profile.username
       );
@@ -1657,7 +1657,7 @@ export function SushiWorkspace() {
       const saved = hosts.find(
         (h) =>
           h.protocol === run.profile.protocol &&
-          h.host === run.profile.host &&
+          h.host.trim().toLowerCase() === run.profile.host.trim().toLowerCase() &&
           Number(h.port) === Number(run.profile.port) &&
           h.username === run.profile.username
       );
@@ -1708,7 +1708,7 @@ export function SushiWorkspace() {
       const existing = tabs.find(
         (t) =>
           t.protocol === "rdp" &&
-          t.profile.host === companion.host &&
+          t.profile.host.trim().toLowerCase() === companion.host.trim().toLowerCase() &&
           Number(t.profile.port) === Number(companion.port) &&
           t.profile.username === companion.username
       );

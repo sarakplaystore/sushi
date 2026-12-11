@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
   );
 
   const guacdCfg = getGuacdConfig();
-  const guacdOk = wsActive ? await checkGuacdAvailable(350) : false;
+  const guacdOk = wsActive ? await checkGuacdAvailable(1000) : false;
 
   const capabilities: SystemCapabilities = {
     mode: isVercel ? "vercel" : isGatewayOnly ? "gateway" : "vps",

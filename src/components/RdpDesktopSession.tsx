@@ -38,6 +38,7 @@ import {
   type ActiveIronRdpHandle,
   connectIronRdpSession,
   describeIronRdpError,
+  isRdpProxyTransportError,
 } from "@/lib/client/ironrdp-engine";
 import { buildServerlessRdpProxyUrl } from "@/lib/client/rdp-serverless-ws";
 import {
@@ -165,6 +166,7 @@ export function RdpDesktopSession({
   const shouldAttemptStreamDefault = Boolean((profile.host || "").trim());
 
   const [guacdFallback, setGuacdFallback] = useState(false);
+  const [forceHttpCleanPath, setForceHttpCleanPath] = useState(false);
   const activeEngine: "guacd" | "ironrdp" =
     guacdAvailable && !guacdFallback ? "guacd" : "ironrdp";
   const activeEngineRef = useRef(activeEngine);
@@ -229,6 +231,29 @@ export function RdpDesktopSession({
     prefsRef.current = prefs;
   }, [prefs]);
 
+  useEffect(() => {
+    setPrefs((prev) => {
+      const nextPerf = profile.rdpPerformance ?? prev.performance;
+      const nextAudio = profile.rdpAudio ?? prev.audio;
+      const nextDrive = profile.rdpDrive ?? prev.drive;
+      if (
+        nextPerf === prev.performance &&
+        nextAudio === prev.audio &&
+        nextDrive === prev.drive
+      ) {
+        return prev;
+      }
+      const next = {
+        ...prev,
+        performance: nextPerf,
+        audio: nextAudio,
+        drive: nextDrive,
+      };
+      prefsRef.current = next;
+      return next;
+    });
+  }, [profile.rdpAudio, profile.rdpDrive, profile.rdpPerformance]);
+
   /** Unlocks the Web Audio context; browsers only allow that after a real click. */
   const unlockAudio = useCallback(async () => {
     if (!prefsRef.current.audio || activeEngineRef.current !== "guacd") return;
@@ -279,7 +304,7 @@ export function RdpDesktopSession({
   }, [runProbe]);
 
   useEffect(() => {
-    if (guacdAvailable) {
+    if (guacdAvailable && !connectedRef.current) {
       setGuacdFallback(false);
     }
   }, [guacdAvailable]);
@@ -330,6 +355,7 @@ export function RdpDesktopSession({
     (force = false) => {
       const stage = stageRef.current;
       if (!stage || !connectedRef.current || !prefsRef.current.fitWindow) return;
+      if (stage.clientWidth <= 100 || stage.clientHeight <= 100) return;
 
       const pane = { width: stage.clientWidth - 8, height: stage.clientHeight - 8 };
 
@@ -460,6 +486,7 @@ export function RdpDesktopSession({
     setHadConnected(false);
     setErrorMessage(null);
     setGuacdFallback(false);
+    setForceHttpCleanPath(false);
     if ((profile.host || "").trim()) {
       setStreamEnabled(true);
       setConnState("connecting");
@@ -495,8 +522,11 @@ export function RdpDesktopSession({
       connectedRef.current = false;
 
       const stageEl = stageRef.current;
+      const stageVisible = Boolean(
+        stageEl && stageEl.clientWidth > 100 && stageEl.clientHeight > 100
+      );
       const initial =
-        prefsRef.current.fitWindow && stageEl
+        prefsRef.current.fitWindow && stageVisible && stageEl
           ? fitRemoteSize(stageEl.clientWidth - 8, stageEl.clientHeight - 8)
           : {
               width: profile.rdpWidth || 1280,
@@ -505,6 +535,7 @@ export function RdpDesktopSession({
       lastSentSizeRef.current = initial;
 
       const useNativeWs =
+        !forceHttpCleanPath &&
         websocketAvailable &&
         (!gatewaySettings.gatewayUrl.trim() || rdpCleanPathAvailable !== false);
 
@@ -627,6 +658,11 @@ export function RdpDesktopSession({
       } catch (err) {
         if (disposed) return;
         connectedRef.current = false;
+        if (useNativeWs && isRdpProxyTransportError(err)) {
+          setForceHttpCleanPath(true);
+          setConnectSeq((value) => value + 1);
+          return;
+        }
         const diag = describeIronRdpError(err);
         setConnState("error");
         setErrorMessage(`${diag.title} — ${diag.detail}`);
@@ -661,25 +697,50 @@ export function RdpDesktopSession({
         recalcScale();
       };
 
-      tunnel.onerror = (status) => {
-        if (disposed) return;
-        connectedRef.current = false;
+      let fellBackToIronRdp = false;
+      const shouldFallbackFromGuacd = (code: number, message?: string) => {
+        if (fellBackToIronRdp) return false;
+        if (profile.rdpSecurity === "rdp") return false;
+        if (connectedRef.current) return false;
         if (
-          (status.code === 0x0202 || status.code === 0x0206 || status.code === 514 || status.code === 518) &&
-          profile.rdpSecurity !== "rdp"
+          code === 512 ||
+          code === 514 ||
+          code === 516 ||
+          code === 518 ||
+          code === 519 ||
+          code === 0
         ) {
-          // guacd daemon or /ws/rdp was unreachable: switch seamlessly to built-in IronRDP WASM.
-          setGuacdFallback(true);
-          setConnectSeq((value) => value + 1);
+          return true;
+        }
+        return Boolean(message && /guacd/i.test(message));
+      };
+
+      const triggerGuacdFallback = () => {
+        fellBackToIronRdp = true;
+        connectedRef.current = false;
+        clearReconnectTimers();
+        setGuacdFallback(true);
+        setConnectSeq((value) => value + 1);
+      };
+
+      tunnel.onerror = (status) => {
+        if (disposed || fellBackToIronRdp) return;
+        if (shouldFallbackFromGuacd(status.code, status.message)) {
+          triggerGuacdFallback();
           return;
         }
+        connectedRef.current = false;
         setConnState("error");
         setErrorMessage(describeRdpStatus(status.code, status.message));
         scheduleReconnect(status.code);
       };
 
       client.onerror = (status) => {
-        if (disposed) return;
+        if (disposed || fellBackToIronRdp) return;
+        if (shouldFallbackFromGuacd(status.code, status.message)) {
+          triggerGuacdFallback();
+          return;
+        }
         connectedRef.current = false;
         setConnState("error");
         setErrorMessage(describeRdpStatus(status.code, status.message));
@@ -687,7 +748,7 @@ export function RdpDesktopSession({
       };
 
       client.onstatechange = (state: number) => {
-        if (disposed) return;
+        if (disposed || fellBackToIronRdp) return;
         if (state === STATE_CONNECTED) {
           connectedRef.current = true;
           setHadConnected(true);
@@ -718,7 +779,7 @@ export function RdpDesktopSession({
        * we were connected" as a drop and rebuild the session.
        */
       tunnel.onstatechange = (state: number) => {
-        if (disposed) return;
+        if (disposed || fellBackToIronRdp) return;
         if (state !== Guacamole.Tunnel.State.CLOSED) return;
         // Only a session that actually produced a picture is retried here; a failure
         // during the handshake already carries a status code of its own.
@@ -834,7 +895,10 @@ export function RdpDesktopSession({
 
       // First frame: start at the pane size so the desktop is crisp immediately.
       const stageEl = stageRef.current;
-      const initial = prefsRef.current.fitWindow && stageEl
+      const stageVisible = Boolean(
+        stageEl && stageEl.clientWidth > 100 && stageEl.clientHeight > 100
+      );
+      const initial = prefsRef.current.fitWindow && stageVisible && stageEl
         ? fitRemoteSize(stageEl.clientWidth - 8, stageEl.clientHeight - 8)
         : {
             width: profile.rdpWidth || 1280,
@@ -907,7 +971,10 @@ export function RdpDesktopSession({
 
   useEffect(() => {
     recalcScale();
-  }, [recalcScale, isActive]);
+    if (isActive && connectedRef.current) {
+      applyRemoteSize(false);
+    }
+  }, [applyRemoteSize, recalcScale, isActive]);
 
   useEffect(() => {
     if (connState === "connected") recalcScale();

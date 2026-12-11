@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
 import type { WebSocket } from "ws";
-import { validateTargetHost } from "./security";
+import { normalizeHostInput, resolveTargetHost } from "./security";
 
 export const RDCLEANPATH_VERSION_1 = 3390; // 3389 + 1
 
@@ -382,6 +382,9 @@ export function parseRdpDestination(destination: string): {
     }
     const host = trimmed.slice(1, bracketEnd);
     const rest = trimmed.slice(bracketEnd + 1);
+    if (rest && !rest.startsWith(":")) {
+      throw new Error(`Invalid RDP destination: ${destination}`);
+    }
     const port = rest.startsWith(":") ? Number.parseInt(rest.slice(1), 10) : 3389;
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`Invalid RDP port in destination: ${destination}`);
@@ -389,16 +392,22 @@ export function parseRdpDestination(destination: string): {
     return { host, port };
   }
 
-  const lastColon = trimmed.lastIndexOf(":");
-  if (lastColon === -1) {
+  if (net.isIPv6(trimmed.split("%")[0])) {
     return { host: trimmed, port: 3389 };
   }
-  const host = trimmed.slice(0, lastColon);
+
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon === -1) {
+    const normalized = normalizeHostInput(trimmed);
+    return { host: normalized.host, port: 3389 };
+  }
+  const rawHost = trimmed.slice(0, lastColon);
   const port = Number.parseInt(trimmed.slice(lastColon + 1), 10);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!rawHost || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid RDP destination: ${destination}`);
   }
-  return { host, port };
+  const normalized = normalizeHostInput(rawHost);
+  return { host: normalized.host, port };
 }
 
 export function mapErrorToRDCleanPathDetails(err: unknown): RDCleanPathErrorDetails {
@@ -475,19 +484,34 @@ export async function performRDCleanPathHandshake(
   x224Request: Buffer,
   options: { ignoreCert?: boolean; timeoutMs?: number } = {}
 ): Promise<RDCleanPathHandshakeResult> {
-  const { host, port } = parseRdpDestination(destination);
-  await validateTargetHost(host, port);
-
+  const { host: parsedHost, port } = parseRdpDestination(destination);
   const ignoreCert = options.ignoreCert !== false;
   const timeoutMs = options.timeoutMs ?? 12_000;
-  const serverAddr = net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
+  const resolved = await resolveTargetHost(parsedHost, port, {
+    timeoutMs: Math.min(4000, timeoutMs),
+  });
+  const host = resolved.host;
+  const serverAddr = net.isIPv6(host.split("%")[0]) ? `[${host}]:${port}` : `${host}:${port}`;
+
+  if (!resolved.isIp && resolved.addresses.length === 0) {
+    throw new RDCleanPathHandshakeError(
+      `Could not resolve RDP hostname "${host}" (DNS lookup failed)`,
+      { errorCode: 1, httpStatusCode: 502, wsaErrorCode: 10051 }
+    );
+  }
 
   return new Promise<RDCleanPathHandshakeResult>((resolve, reject) => {
     let settled = false;
     const chunks: Buffer[] = [];
     let totalBytes = 0;
 
-    const tcpSocket = net.createConnection({ host, port });
+    const tcpSocket = net.createConnection({
+      host,
+      port,
+      lookup: resolved.lookup,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 1000,
+    });
     tcpSocket.setNoDelay(true);
 
     const timer = setTimeout(() => {
@@ -530,7 +554,7 @@ export async function performRDCleanPathHandshake(
     const onTcpData = (chunk: Buffer) => {
       chunks.push(chunk);
       totalBytes += chunk.length;
-      if (totalBytes < 4) return;
+      if (totalBytes < 7) return;
 
       const combined = Buffer.concat(chunks, totalBytes);
       if (combined[0] !== 0x03) {
@@ -554,10 +578,20 @@ export async function performRDCleanPathHandshake(
         return;
       }
       if (combined.length < tpktLen) return;
+      if ((combined[5] & 0xf0) !== 0xd0) {
+        fail(
+          new RDCleanPathHandshakeError(
+            `Unexpected X.224 PDU type 0x${combined[5].toString(16)} from ${serverAddr}`,
+            { errorCode: 2, httpStatusCode: 502 }
+          )
+        );
+        return;
+      }
 
       tcpSocket.removeListener("data", onTcpData);
       tcpSocket.removeListener("close", onTcpCloseBeforeUpgrade);
       tcpSocket.removeAllListeners("error");
+      tcpSocket.pause();
 
       const x224Response = Buffer.from(combined.subarray(0, tpktLen));
       const remainder = combined.subarray(tpktLen);
@@ -608,7 +642,7 @@ export async function performRDCleanPathHandshake(
       const tlsSocket = tls.connect(
         {
           socket: tcpSocket,
-          servername: net.isIP(host) ? undefined : host,
+          servername: resolved.isIp ? undefined : host,
           rejectUnauthorized: !ignoreCert,
         },
         () => {

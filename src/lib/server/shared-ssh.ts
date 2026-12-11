@@ -702,9 +702,13 @@ export function findSharedSessionByHost(
   port: number,
   username: string
 ): SharedSshSession | undefined {
-  const target = `${username}@${host}:${port}`;
+  const normalizedHost = host.trim().toLowerCase();
+  const target = `${username}@${normalizedHost}:${port}`;
   return [...registry().values()].find(
-    (s) => s.isShared && s.status === "live" && `${s.username}@${s.host}:${s.port}` === target
+    (s) =>
+      s.isShared &&
+      s.status === "live" &&
+      `${s.username}@${s.host.trim().toLowerCase()}:${s.port}` === target
   );
 }
 

@@ -14,6 +14,8 @@ import {
   Palette,
   Loader2,
   Ban,
+  Hand,
+  OctagonX,
   Keyboard,
   ChevronUp,
   ChevronDown,
@@ -116,7 +118,7 @@ import {
   type SshConnectFailure,
 } from "@/lib/client/ssh-retry";
 import { SshConnectErrorCard } from "@/components/SshConnectErrorCard";
-import { fetchRunStatus } from "@/lib/client/run-status";
+import { fetchRunStatus, stopHostBackgroundProcesses } from "@/lib/client/run-status";
 import type { ResumableRun } from "@/lib/client/session-resume";
 import { TranslatePanel } from "@/components/TranslatePanel";
 
@@ -152,6 +154,7 @@ interface SshTerminalSessionProps {
    * Called after stopping all background SSH processes on this host so any
    * persisted resumable runs for this host are also cleared in the workspace.
    */
+  onBackgroundStopped?: () => void;
   /**
    * A run to take over: the command line is replayed in the terminal and, when the
    * command is still alive on the host, its output log is redrawn and keystrokes are
@@ -244,6 +247,7 @@ export function SshTerminalSession({
   onPtySafetyChange,
   onConnected,
   onRunChange,
+  onBackgroundStopped,
   resumeRun,
   broadcastCommand,
   onBroadcastCommand,
@@ -352,7 +356,7 @@ export function SshTerminalSession({
 
   const requestPtyRetention = useCallback((action: "enable" | "disable") => {
     if (!ptyReadyRef.current || !sendShareControl({ type: "persistence", action })) {
-      setPtyRetentionError("The terminal is disconnected; reconnect before changing Keep running.");
+      setPtyRetentionError("The terminal is disconnected; reconnect before changing Hold.");
       return;
     }
     clearPtyControlTimer();
@@ -360,7 +364,7 @@ export function SshTerminalSession({
     setPtyRetentionError(null);
     ptyControlTimerRef.current = setTimeout(() => {
       setPtyRetention("unconfirmed");
-      setPtyRetentionError("The gateway did not confirm this change. Do not close the tab until Keep running is confirmed.");
+      setPtyRetentionError("The gateway did not confirm this change. Do not close the tab until Hold is confirmed.");
       ptyControlTimerRef.current = null;
     }, 5000);
   }, [clearPtyControlTimer, sendShareControl]);
@@ -396,7 +400,7 @@ export function SshTerminalSession({
     const check = () => {
       if (hasCurrentSavedPty()) return;
       setPtyRetention("unconfirmed");
-      setPtyRetentionError("The saved terminal identifier is no longer available in this browser. Keep this tab open and enable Keep running again.");
+      setPtyRetentionError("The saved terminal identifier is no longer available in this browser. Keep this tab open and enable Hold again.");
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key === RETAINED_PTY_KEY || event.key === null) check();
@@ -451,6 +455,51 @@ export function SshTerminalSession({
     setRetryIn(null);
     setConnectSeq((n) => n + 1);
   }, [tabId]);
+
+  // ---- stop background SSH processes on this host ---------------------------
+  /** Transient result banner of the Stop background action. */
+  const [bgStopNote, setBgStopNote] = useState<{
+    tone: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const [stoppingBgProcesses, setStoppingBgProcesses] = useState(false);
+  const bgStopNoteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showBgStopNote = useCallback((tone: "ok" | "error", text: string) => {
+    if (bgStopNoteTimer.current) clearTimeout(bgStopNoteTimer.current);
+    setBgStopNote({ tone, text });
+    bgStopNoteTimer.current = setTimeout(() => setBgStopNote(null), 6000);
+  }, []);
+  /**
+   * Stops every background SSH process and detached Sushi run on this host
+   * through the gateway's exec/stop route, then clears the persisted resumable
+   * runs of this host in the workspace (`onBackgroundStopped`).
+   */
+  const handleStopBackgroundProcesses = useCallback(async () => {
+    if (stoppingBgProcesses) return;
+    setStoppingBgProcesses(true);
+    try {
+      const result = await stopHostBackgroundProcesses(profile, gatewaySettings);
+      if (!result.ok) {
+        throw new Error(result.error || `HTTP error while stopping background processes on ${profile.host}.`);
+      }
+      onBackgroundStopped?.();
+      showBgStopNote(
+        "ok",
+        result.stoppedCount > 0
+          ? `Stopped ${result.stoppedCount} background process${result.stoppedCount === 1 ? "" : "es"} on ${profile.host}.`
+          : `No background SSH processes are running on ${profile.host}.`
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "Unknown error";
+      showBgStopNote("error", `Could not stop background SSH processes on ${profile.host}: ${reason}`);
+    } finally {
+      setStoppingBgProcesses(false);
+    }
+  }, [gatewaySettings, onBackgroundStopped, profile, showBgStopNote, stoppingBgProcesses]);
+  // The note timer must not fire after this tab is gone.
+  useEffect(() => () => {
+    if (bgStopNoteTimer.current) clearTimeout(bgStopNoteTimer.current);
+  }, []);
 
   const startSharing = useCallback(
     async (options: ShareStartOptions) => {
@@ -2257,6 +2306,10 @@ export function SshTerminalSession({
         let gotServerMessage = false;
         let lastServerError = "";
         let keepByDefault = true;
+        /** Set when a ping went out with no answer yet; any inbound frame clears it. */
+        let unansweredPingSince: number | null = null;
+        /** The lost-socket path runs once, whether onclose or the watchdog gets there first. */
+        let socketLostHandled = false;
         try { keepByDefault = localStorage.getItem("sushi.keepPtyAlive") !== "0"; } catch { /* storage is checked again below */ }
         const requestedKeep = !savedPty && retainedPtySupported && keepByDefault;
         const usingRemoteGateway = Boolean(gatewaySettings.gatewayUrl.trim());
@@ -2286,6 +2339,52 @@ export function SshTerminalSession({
           return true;
         };
 
+        /**
+         * Runs exactly once when the live socket drops: device sleep, network
+         * blip, or gateway restart. When this terminal is held on the gateway
+         * (saved PTY record still in this browser), schedule an automatic
+         * reattach so the session survives the drop instead of leaving a frozen
+         * disconnected screen.
+         */
+        const handleSocketLost = () => {
+          if (socketLostHandled) return;
+          socketLostHandled = true;
+          ptyReadyRef.current = false;
+          if (pendingShareRef.current) {
+            pendingShareRef.current = null;
+            setShareBusy(false);
+            setShareError("The terminal disconnected before sharing could start.");
+          }
+          setShareBusy(false);
+          setStatus("disconnected");
+          connectingRef.current = false;
+          if (ptyControlTimerRef.current) clearPtyControlTimer();
+          const heldId = ptySessionIdRef.current;
+          const canAutoResume = Boolean(heldId) && hasCurrentSavedPty();
+          if (!ended) {
+            setPtyRetention("unconfirmed");
+            setPtyRetentionError(
+              canAutoResume
+                ? "Disconnected. Reattaching to the same saved terminal; it may still be running on the gateway."
+                : heldId
+                  ? "Disconnected. Reconnect to check the same saved terminal; it may still be running on the gateway."
+                  : "Disconnected. This terminal was not confirmed as saved for reattachment."
+            );
+            if (heldId) {
+              term.writeln(
+                canAutoResume
+                  ? "\r\n\x1b[33mConnection lost — reattaching to the held terminal…\x1b[0m"
+                  : "\r\n\x1b[33mDisconnected. Reconnect to try the same saved terminal; it may still be running on the gateway.\x1b[0m"
+              );
+            }
+            // Held terminals reconnect by themselves: the gateway still owns the
+            // shell, so waking this device resumes it without a click.
+            if (canAutoResume) setRetryIn(SSH_RETRY_DELAY_SECONDS);
+          }
+          setSharedInfo(null);
+          setSharePasscode(null);
+        };
+
         ws.onopen = () => {
           if (disposed || wsRef.current !== ws) { ws.close(); return; }
           ws.send(
@@ -2311,16 +2410,37 @@ export function SshTerminalSession({
           );
 
           pingInterval = setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: "ping" }));
+            if (ws.readyState !== WebSocket.OPEN) return;
+            // A gateway silent through a whole extra ping round is gone even
+            // though readyState still says OPEN (device slept, network dropped):
+            // force the socket closed so a held terminal reattaches instead of
+            // showing a frozen "connected" screen.
+            if (
+              openedReady &&
+              unansweredPingSince !== null &&
+              Date.now() - unansweredPingSince > 45_000
+            ) {
+              handleSocketLost();
+              try { ws.close(); } catch { /* already closing */ }
+              return;
             }
-          }, 20000);
+            if (unansweredPingSince === null) unansweredPingSince = Date.now();
+            try {
+              ws.send(JSON.stringify({ type: "ping" }));
+            } catch {
+              // The socket died between the readyState check and the write.
+              if (openedReady) handleSocketLost();
+              try { ws.close(); } catch { /* already gone */ }
+            }
+          }, 20_000);
         };
 
         ws.onmessage = (event) => {
           // A queued frame from an old socket must not overwrite the new shell's
           // saved ID or state after a retry/remount.
           if (disposed || wsRef.current !== ws) return;
+          // Any frame proves the gateway is alive: cancel the silent-socket watchdog.
+          unansweredPingSince = null;
           try {
             const msg = JSON.parse(event.data);
             if (msg.type !== "pong") gotServerMessage = true;
@@ -2387,7 +2507,7 @@ export function SshTerminalSession({
                 const cleared = forgetRetainedPty(tabId, id || undefined);
                 ptySessionIdRef.current = null;
                 setPtyRetention("off");
-                setPtyRetentionError(cleared ? null : "Keep running is off, but browser storage could not be updated. A stale saved terminal may remain in the list.");
+                setPtyRetentionError(cleared ? null : "Hold is off, but browser storage could not be updated. A stale saved terminal may remain in the list.");
                 try { localStorage.setItem("sushi.keepPtyAlive", "0"); } catch { /* preference only */ }
               } else if (msg.action === "error") {
                 setPtyRetention("unconfirmed");
@@ -2479,29 +2599,18 @@ export function SshTerminalSession({
 
         ws.onclose = (event) => {
           if (disposed || wsRef.current !== ws) return;
+          // A live socket that drops goes through handleSocketLost (which may
+          // already have run from the silent-socket watchdog): held terminals
+          // reattach by themselves.
+          if (openedReady) {
+            handleSocketLost();
+            return;
+          }
           ptyReadyRef.current = false;
           if (pendingShareRef.current) {
             pendingShareRef.current = null;
             setShareBusy(false);
             setShareError("The terminal disconnected before sharing could start.");
-          }
-          if (openedReady) {
-            setShareBusy(false);
-            setStatus("disconnected");
-            connectingRef.current = false;
-            if (ptyControlTimerRef.current) clearPtyControlTimer();
-            if (!ended) {
-              setPtyRetention("unconfirmed");
-              setPtyRetentionError(ptySessionIdRef.current
-                ? "Disconnected. Reconnect to check the same saved terminal; it may still be running on the gateway."
-                : "Disconnected. This terminal was not confirmed as saved for reattachment.");
-              if (ptySessionIdRef.current) {
-                term.writeln("\r\n\x1b[33mDisconnected. Reconnect to try the same saved terminal; it may still be running on the gateway.\x1b[0m");
-              }
-            }
-            setSharedInfo(null);
-            setSharePasscode(null);
-            return;
           }
           if (savedPty) {
             setResumeProblem(true);
@@ -3107,7 +3216,8 @@ export function SshTerminalSession({
             <Trash2 className="h-3.5 w-3.5" />
           </button>
 
-          {/* Keep the gateway PTY retained automatically where supported. */}
+          {/* Hold: keep this private PTY on the gateway across a closed tab or a
+              sleeping device; serverless commands get the No timeout toggle. */}
           {transportMode === "serverless" ? (
             <button
               type="button"
@@ -3127,13 +3237,45 @@ export function SshTerminalSession({
               <Infinity className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">No timeout</span>
             </button>
-          ) : ptyCapability && status === "connected" ? (
-            <button type="button" onClick={endPty}
-              className="flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-500/22"
-              title="End this SSH terminal and disconnect anyone sharing it">
-              <Square className="h-3 w-3 fill-current" /> End terminal
-            </button>
-          ) : null}
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => requestPtyRetention(ptyRetention === "on" ? "disable" : "enable")}
+                disabled={
+                  status !== "connected" ||
+                  !ptyCapability ||
+                  ptyRetention === "pending" ||
+                  ptyRetention === "checking"
+                }
+                aria-pressed={ptyRetention === "on"}
+                className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  ptyRetention === "on"
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                    : ptyRetention === "unconfirmed"
+                      ? "border-amber-500/40 bg-amber-500/12 text-amber-200 hover:bg-amber-500/22"
+                      : "border-white/10 bg-white/5 text-slate-200 hover:bg-white/10"
+                }`}
+                title={
+                  ptyCapability
+                    ? "Keep this private PTY on the gateway: closing this tab or letting this device sleep keeps this shell running — reopen the terminal to resume exactly where you are."
+                    : "This gateway does not advertise private terminal retention. Update the gateway before closing this tab."
+                }
+              >
+                <Hand className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">
+                  {ptyRetention === "on" ? "Hold on" : "Hold"}
+                </span>
+              </button>
+              {ptyCapability && status === "connected" && (
+                <button type="button" onClick={endPty}
+                  className="flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-500/22"
+                  title="End this SSH terminal and disconnect anyone sharing it">
+                  <Square className="h-3 w-3 fill-current" /> End terminal
+                </button>
+              )}
+            </>
+          )}
 
           <button
             type="button"
@@ -3174,8 +3316,41 @@ export function SshTerminalSession({
             <Trash2 className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Close all SSH</span>
           </button>
+          <button
+            type="button"
+            onClick={() => void handleStopBackgroundProcesses()}
+            disabled={stoppingBgProcesses}
+            className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"
+            title="Stop every background SSH process and detached Sushi run on this host"
+          >
+            <OctagonX className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">
+              {stoppingBgProcesses ? "Stopping…" : "Stop background"}
+            </span>
+          </button>
         </div>
       </div>
+
+      {bgStopNote && (
+        <div
+          role="status"
+          className={`flex flex-wrap items-center gap-2 border-b px-4 py-1.5 text-[11px] ${
+            bgStopNote.tone === "ok"
+              ? "border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-100"
+              : "border-rose-500/30 bg-rose-500/[0.06] text-rose-100"
+          }`}
+        >
+          {bgStopNote.text}
+          <button
+            type="button"
+            onClick={() => setBgStopNote(null)}
+            className="ml-auto rounded border border-white/10 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:bg-white/10"
+            title="Dismiss"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {transportMode === "ws" && ptyRetention === "on" && status === "connected" && (
         <div role="status" className="border-b border-emerald-500/20 bg-emerald-500/[0.06] px-4 py-1.5 text-[11px] text-emerald-100">
@@ -3186,8 +3361,8 @@ export function SshTerminalSession({
       {transportMode === "ws" && (ptyRetentionError || (status === "connected" && ptyRetention !== "on" && ptyRetention !== "pending")) && (
         <div role="status" className="border-b border-amber-500/25 bg-amber-500/10 px-4 py-1.5 text-[11px] text-amber-100">
           {ptyRetentionError || (!ptyCapability
-            ? "This gateway does not support private terminal retention. Update the gateway before closing this tab."
-            : "Keep running is off. Closing the tab may end this SSH terminal and its running command.")}
+            ? "This gateway does not advertise private terminal retention. Update the gateway before closing this tab."
+            : "Hold is off. Closing the tab may end this SSH terminal and its running command.")}
         </div>
       )}
       {resumeProblem && (

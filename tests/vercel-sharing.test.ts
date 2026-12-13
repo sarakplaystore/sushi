@@ -105,6 +105,9 @@ async function startSsh() {
   });
   const state = { shells: 0, sizes: [] as Array<{ cols: number; rows: number }> };
   const server = new SshServer({ hostKeys: [privateKey] }, (client) => {
+    // The gateway child is killed during teardown; a resulting socket RST must
+    // not surface as an unhandled 'error' event and crash the test process.
+    client.on("error", () => {});
     client.on("authentication", (ctx) => {
       if (ctx.method === "password" && ctx.username === "tester" && ctx.password === SSH_PASSWORD) ctx.accept();
       else ctx.reject();

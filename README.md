@@ -75,7 +75,7 @@ Sushi is designed around a **Hybrid VPS + Serverless Architecture**:
   - **Who is in here**: a live roster with names and join times, and a `… is typing` hint so two people do not drive at once; **New code** invalidates the old one instantly
   - **Let teammates type** is the default; switch it off for a read-only share when someone should only watch
   - **Scrollback replay** for late joiners (256 KB ring buffer), terminal size follows the smallest attached screen, and **Stop sharing** disconnects guests while your own terminal keeps running
-- Serverless commands can survive a closed tab with **No timeout**; compatible persistent gateways can also keep a private WebSocket PTY for reattachment. Recently connected hosts are remembered.
+- Serverless commands can survive a closed tab with **No timeout**; compatible persistent gateways keep a private WebSocket PTY for reattachment with the **Hold** toggle ("Keep this private PTY on the gateway"). Recently connected hosts are remembered.
 - One merged entry per machine in the sidebar and launchpad, plus **All hosts** (`/hosts`) — one table of every machine with its SSH/SFTP/RDP ports and one link each — and `GET /api/hosts` for scripts
   - **Translate selected text**: highlight any text in the terminal and hit the **Translate** button — the translation appears in a panel above the terminal (Chinese by default, 14 target languages, remembered per browser). Translates through Sushi's own `/api/translate` (see *Translating text* below)
 - **SFTP File Manager (`/api/sftp/*`)**
@@ -219,12 +219,15 @@ storage, no new sync path.
 
 On a VPS/Docker install or a Vercel frontend with an attached **persistent, compatible
 WebSocket gateway**, Sushi can keep the *same private SSH PTY* when you close a
-browser tab or a Sushi workspace tab. The terminal starts with **Keep running** on by
-default. Wait for **Keep running on** and the saved-for-reattachment message before
+browser tab or a Sushi workspace tab. The terminal starts with the **Hold** toggle on
+by default. Wait for **Hold on** and the saved-for-reattachment message before
 closing the tab; if the gateway cannot register the shell or the browser cannot save
 its identifier, Sushi warns instead of claiming the terminal is protected. The toggle
 can also be enabled while a command is already running on a compatible gateway.
 
+- If the connection drops while **Hold** is on — device sleep, a network blip, or a
+  gateway restart — Sushi notices the silent gateway and reattaches to the held shell
+  automatically, so the terminal keeps holding your place without a manual Reconnect.
 - Reopen Sushi in the **same browser** and sign in again. An open workspace tab is
   restored and reattaches to its original shell. If you closed the workspace tab with
   **×**, find it under **Launchpad → Saved WebSocket terminals → Resume terminal**
@@ -232,7 +235,7 @@ can also be enabled while a command is already running on a compatible gateway.
   to the existing PTY; no command or initial `cd` is run again.
 - **End terminal** closes the SSH session and disconnects any shared participants;
   foreground commands are normally interrupted, while independently detached processes
-  may continue. Turning **Keep running** off means a private shell closes when its last
+  may continue. Turning **Hold** off means a private shell closes when its last
   tab disconnects; an active team share still follows the share lifecycle. **Forget**
   removes the browser's saved entry but **does not stop** the shell: return to it and
   choose **End terminal** if you want to stop it.
@@ -262,7 +265,7 @@ feature is separate from **No timeout** for serverless HTTP commands below.
 
 ## Team sharing — one SSH session, several people
 
-A normal Sushi terminal is private, including when **Keep running** retains it.
+A normal Sushi terminal is private, including when **Hold** retains it.
 **Share** (in the terminal header) turns that shell into a shared one:
 
 1. Open a host's terminal and hit **Share**. The terminal font starts at **12**;
@@ -1296,7 +1299,7 @@ ways past a question — including the old curses installers (`Configuring light
 - `POST /api/ssh/exec/run` answers *is it still running?* in one round trip (`test -p` on the FIFO,
   `tail -c` of the log, max 256 KiB, both paths validated against the exact `/tmp/.sushi-…` shapes).
   These run cards are for serverless commands. A WebSocket PTY uses the separate private
-  **Keep running** and **Saved WebSocket terminals** mechanism described above.
+  **Hold** and **Saved WebSocket terminals** mechanism described above.
 
 Ctrl+C sends a real SIGINT when stdin is live and cancels the request otherwise, and always leaves the
 session healthy. After a deployment, an open tab shows a **Reload** banner instead of silently keeping

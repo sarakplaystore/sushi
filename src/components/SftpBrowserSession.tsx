@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   Folder,
+  Home,
   FileText,
   FileCode2,
   Link2,
@@ -243,6 +244,16 @@ export function SftpBrowserSession({
   const showNotice = (ok: boolean, msg: string) => {
     setToast({ ok, msg });
     setTimeout(() => setToast(null), 3200);
+  };
+
+  const copyPath = async (path: string) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(path);
+      showNotice(true, "Path copied to clipboard");
+    } catch {
+      showNotice(false, "Could not copy the path. Select it in the address bar to copy it.");
+    }
   };
 
   const loadDirectory = useCallback(
@@ -858,6 +869,15 @@ export function SftpBrowserSession({
           <div className="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-1">
             <button
               type="button"
+              onClick={() => void loadDirectory(".")}
+              aria-label="Go to home directory"
+              title="Go to the current SFTP user's home directory"
+              className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <Home className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
               onClick={navigateParent}
               disabled={!cwd || cwd === "/"}
               className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white disabled:opacity-35"
@@ -887,7 +907,12 @@ export function SftpBrowserSession({
                   type="text"
                   value={pathInput}
                   onChange={(e) => setPathInput(e.target.value)}
-                  onBlur={() => setEditingPath(false)}
+                  onBlur={() => { setEditingPath(false); setPathInput(cwd); }}
+                  onFocus={(e) => e.currentTarget.select()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") { setPathInput(cwd); setEditingPath(false); }
+                  }}
+                  aria-label="Remote directory path"
                   autoFocus
                   className="font-mono-code w-full rounded-lg border border-sky-500/50 bg-[#090b10] px-3 py-1 text-xs text-white outline-none"
                 />
@@ -928,6 +953,24 @@ export function SftpBrowserSession({
                 })}
               </div>
             )}
+            <button
+              type="button"
+              onClick={() => { setPathInput(cwd); setEditingPath(true); }}
+              aria-label="Edit directory path"
+              title="Type a directory path"
+              className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyPath(cwd)}
+              aria-label="Copy current directory path"
+              title="Copy current directory path"
+              className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <Copy className="h-3.5 w-3.5" />
+            </button>
           </div>
 
           {/* Right Toolbar */}
@@ -1105,10 +1148,7 @@ export function SftpBrowserSession({
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard
-                      ?.writeText(rowMenu.entry.path)
-                      .then(() => showNotice(true, "Path copied"))
-                      .catch(() => showNotice(false, "Could not copy the path"));
+                    void copyPath(rowMenu.entry.path);
                     setRowMenu(null);
                   }}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-300 hover:bg-white/8"

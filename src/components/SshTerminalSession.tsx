@@ -436,7 +436,7 @@ export function SshTerminalSession({
   const endPty = useCallback(() => {
     if (!window.confirm("End this SSH terminal? The shell and any shared participants will be disconnected. Foreground commands are usually interrupted, but detached processes may continue.")) return;
     if (!ptyReadyRef.current || !sendShareControl({ type: "persistence", action: "end" })) {
-      setPtyRetentionError("Could not end the terminal while disconnected. Reconnect to the saved terminal and try again.");
+      setPtyRetentionError("Could not end the terminal while disconnected. Resume it from Saved WebSocket terminals if you need to end it.");
     }
   }, [sendShareControl]);
 
@@ -2736,13 +2736,39 @@ export function SshTerminalSession({
     return () => clearTimeout(timer);
   }, [retryIn]);
 
-  /** Reconnect a saved PTY by ID, or explicitly warn before replacing a live one. */
+  /**
+   * Reconnect is a confirmed fresh start, never a silent reattach: it asks the
+   * user first, disconnects the current shell, closes the resume task (the held
+   * PTY on the gateway, this browser's saved identifier, a pending auto-reattach
+   * and a pending run takeover) and opens a brand-new shell.
+   */
   const reconnectNow = useCallback(() => {
-    if (modeRef.current === "ws" && ptyReadyRef.current && !(ptyRetention === "on" && hasCurrentSavedPty()) &&
-        !window.confirm("This terminal is not confirmed as saved. Reconnecting will replace its shell and may stop its running command. Reconnect anyway?")) return;
+    if (!window.confirm(
+      "Disconnect and start a fresh shell? The saved resume session will be closed and nothing will be resumed. " +
+      "The old terminal may still be running on the gateway until its idle limit; foreground commands are usually interrupted, but detached processes may continue."
+    )) return;
+    // Close the resume task in this browser: without a saved identifier the next
+    // connect can only open a new shell (abort if storage refuses to forget it).
+    const saved = loadRetainedPtys().find((entry) => entry.tabId === tabId);
+    if (saved && !forgetRetainedPty(tabId, saved.sessionId)) {
+      setPtyRetentionError("Could not update browser storage; the saved terminal was not forgotten. Try again.");
+      return;
+    }
+    // Close the resume task: cancel a pending auto-reattach countdown…
     setRetryIn(null);
+    // …and a pending "go back to my command" takeover for this tab.
+    resumeRunRef.current = null;
+    publishRun(null);
+    if (modeRef.current === "ws") {
+      // Close the resume task on the gateway too: `end` destroys the held shell
+      // while the socket is still alive.
+      if (ptyReadyRef.current) sendShareControl({ type: "persistence", action: "end" });
+      ptySessionIdRef.current = null;
+      setResumeProblem(false);
+      setPtyRetention("checking");
+    }
     setConnectSeq((n) => n + 1);
-  }, [hasCurrentSavedPty, ptyRetention]);
+  }, [publishRun, sendShareControl, tabId]);
 
   // Update theme & font size dynamically without dropping SSH session!
   useEffect(() => {
@@ -3302,7 +3328,7 @@ export function SshTerminalSession({
             type="button"
             onClick={reconnectNow}
             className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-slate-200 transition hover:bg-white/10"
-            title="Reconnect SSH session"
+            title="Disconnect and start a fresh shell: closes the saved resume session instead of resuming it (asks for confirmation)"
           >
             <RotateCw className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Reconnect</span>

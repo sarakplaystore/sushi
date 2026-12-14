@@ -228,6 +228,9 @@ can also be enabled while a command is already running on a compatible gateway.
 - If the connection drops while **Hold** is on — device sleep, a network blip, or a
   gateway restart — Sushi notices the silent gateway and reattaches to the held shell
   automatically, so the terminal keeps holding your place without a manual Reconnect.
+- **Reconnect** in the terminal header is the opposite of a resume: it asks for
+  confirmation, disconnects, closes the saved resume session (ending the held shell
+  when the socket is still alive) and opens a fresh shell instead of reattaching.
 - Reopen Sushi in the **same browser** and sign in again. An open workspace tab is
   restored and reattaches to its original shell. If you closed the workspace tab with
   **×**, find it under **Launchpad → Saved WebSocket terminals → Resume terminal**

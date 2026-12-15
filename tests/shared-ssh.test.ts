@@ -115,6 +115,9 @@ async function startSshServer(): Promise<{ port: number; close: () => void; shel
 
   const state = { shells: 0, lastResize: { cols: 0, rows: 0 } };
   const server = new SshServer({ hostKeys: [privateKey] }, (client) => {
+    // The gateway child is killed during teardown; a resulting socket RST must
+    // not surface as an unhandled 'error' event and crash the test process.
+    client.on("error", () => {});
     client.on("authentication", (ctx) => {
       if (ctx.method === "password" && ctx.username === "team" && ctx.password === "sushipass") {
         ctx.accept();

@@ -3795,6 +3795,7 @@ export function SushiWorkspace() {
                     onPtySafetyChange={handlePtySafetyChange}
                     onConnected={() => handleSessionConnected(tab.profile, tab.profile.id)}
                     onRunChange={(run) => handleRunUpdated(run, tab.id)}
+                    onBackgroundStopped={() => clearHostResumableRuns(tab.profile)}
                     resumeRun={tabResumes[tab.id] ?? null}
                     broadcastCommand={broadcastCommand}
                     onBroadcastCommand={() => {

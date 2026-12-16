@@ -94,7 +94,8 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
 
     PROMPT_PATTERNS = (b"Uninstall Sushi while preserving data? [y/N]:", b"Reinstall Sushi while preserving data? [y/N]:", b"Web UI port [", b"Install method [",
                        b"Domain for HTTPS (optional, Enter to skip):",
-                       b"Continue and potentially restart it? [y/N]:")
+                       b"Continue and potentially restart it? [y/N]:",
+                       b"Fall back to building from source (--build) instead? [y/N]:")
 
     @staticmethod
     def answer_new_prompts(master, output, answers, sent):
@@ -545,7 +546,12 @@ if [ "$1" = inspect ]; then exit 1; fi''')
         self.assertEqual([x for x in env_file.read_text().splitlines() if x.startswith("PORT=")], ["PORT=5678"])
         self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
 
-    def test_auto_upgrade_requires_clean_main_checkout(self):
+    def test_auto_rerun_with_dirty_checkout_reuses_local_copy(self):
+        # Regression (duplicate install): re-running the one-liner on a
+        # checkout with uncommitted changes used to die with "commit or
+        # stash them, then rerun with --upgrade" even though the re-run had
+        # already been auto-converted to an upgrade — a dead end. A plain
+        # re-run now warns, skips the pull, and proceeds with the local copy.
         env_file = self.target / ".env"
         env_file.write_text("PORT=5050\nSUSHI_AUTH_SECRET=keep\n")
         (self.target / ".git").mkdir()
@@ -554,19 +560,70 @@ case "$*" in
   *branch*) echo "${TEST_BRANCH:-main}" ;;
   *status*) printf '%s' "${TEST_CHANGES:-}" ;;
 esac''')
-        # Auto-upgrade refuses a checkout that is not on clean main.
-        result = self.run_installer("--port", "5050", env={**self.env, "TEST_BRANCH": "custom"})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not main", result.stderr)
-        self.assertNotIn("git pull", self.log.read_text())
-        result = self.run_installer("--port", "5050", env={**self.env, "TEST_CHANGES": " M file"})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("uncommitted changes", result.stderr)
-        self.assertNotIn("git pull", self.log.read_text())
-        # A clean main checkout is pulled and upgraded.
+        for extra_env in ({"TEST_BRANCH": "custom"}, {"TEST_CHANGES": " M docker-compose.yml"}):
+            self.log.write_text("")
+            result = self.run_installer("--port", "5050", env={**self.env, **extra_env})
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("not a clean main branch; using the local copy without pulling", result.stdout)
+            self.assertNotIn("git pull", self.log.read_text())
+            self.assertIn("Sushi is up!", result.stdout)
+            self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+        # A clean main checkout is still pulled and upgraded.
+        self.log.write_text("")
         result = self.run_installer("--port", "5050")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("git pull --ff-only", self.log.read_text())
+
+    def test_duplicate_install_fallback_to_build_with_dirty_checkout(self):
+        # The reported screenshot: saved port 1112, prebuilt detected, only
+        # Compose v1 available, user accepts the --build fallback, then the
+        # dirty checkout killed the install. It must now complete with the
+        # build, keeping the saved port and secret, without pulling.
+        env_file = self.target / ".env"
+        original = "PORT=1112\nSUSHI_AUTH_SECRET=keep\n"
+        env_file.write_text(original)
+        (self.target / ".git").mkdir()
+        self.fake("git", '''printf "git %s\\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo main ;;
+  *status*) printf ' M docker-compose.yml' ;;
+esac''')
+        self.fake("docker-compose", 'printf "v1 PORT=%s %s\\n" "${PORT-}" "$*" >> "$TEST_LOG"')
+        code, output = self.run_piped_tty(
+            ["y"], env={**self.env, "TEST_NO_V2": "1"})
+        self.assertEqual(code, 0, output)
+        self.assertIn("Fall back to building from source (--build) instead?", output)
+        self.assertIn("using the local copy without pulling", output)
+        self.assertIn("M docker-compose.yml", output)
+        self.assertIn("http://<your-vps-ip>:1112", output)
+        log = self.log.read_text()
+        self.assertNotIn("git pull", log)
+        self.assertIn("v1 PORT=1112 up -d --build --force-recreate", log)
+        self.assertEqual([x for x in env_file.read_text().splitlines() if x.startswith("PORT=")], ["PORT=1112"])
+        self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+
+    def test_explicit_upgrade_requires_clean_main_checkout(self):
+        # Only an explicit --upgrade is strict: it refuses a checkout that is
+        # not on clean main (but a plain re-run, above, reuses the local copy).
+        env_file = self.target / ".env"
+        original = "PORT=5050\nSUSHI_AUTH_SECRET=keep\n"
+        env_file.write_text(original)
+        (self.target / ".git").mkdir()
+        self.fake("git", '''printf "git %s\\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo "${TEST_BRANCH:-main}" ;;
+  *status*) printf '%s' "${TEST_CHANGES:-}" ;;
+esac''')
+        result = self.run_installer("--upgrade", "--port", "5050", env={**self.env, "TEST_BRANCH": "custom"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not main", result.stderr)
+        self.assertNotIn("git pull", self.log.read_text())
+        result = self.run_installer("--upgrade", "--port", "5050", env={**self.env, "TEST_CHANGES": " M file"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("uncommitted changes", result.stderr)
+        self.assertNotIn("git pull", self.log.read_text())
+        # The refused upgrade leaves the existing configuration untouched.
+        self.assertEqual(env_file.read_text(), original)
 
     def test_invalid_timeout_is_rejected(self):
         for value in ("-1", "x", "1.5", ""):

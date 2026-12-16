@@ -46,6 +46,7 @@ ASSUME_YES=0
 REINSTALL=0
 UNINSTALL=0
 UPGRADE=0
+UPGRADE_EXPLICIT=0 # 1 only when --upgrade was passed explicitly (see choose_reinstall)
 COMPOSE_KIND=""
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -90,7 +91,7 @@ while [ $# -gt 0 ]; do
     --yes) ASSUME_YES=1; shift ;;
     --reinstall) REINSTALL=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
---upgrade) UPGRADE=1; shift ;;
+    --upgrade) UPGRADE=1; UPGRADE_EXPLICIT=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1 (try --help)" ;;
   esac
@@ -302,7 +303,12 @@ choose_reinstall() {
   fi
   # Automatically stop the running Sushi and upgrade in place, keeping port,
   # .env, vault and data — no port, method or domain prompts. Use --reinstall
-  # for the interactive reinstall flow.
+  # for the interactive reinstall flow. This auto-upgrade is deliberately
+  # lenient (UPGRADE_EXPLICIT stays 0): a plain re-run — e.g. repeating the
+  # one-liner after a failed or finished first install — must not die just
+  # because the checkout has uncommitted changes or is off main; it reuses
+  # the local copy instead (see ensure_source). Only an explicit --upgrade
+  # requires a clean main checkout so it can pull the latest source safely.
   UPGRADE=1
   return 0
 }
@@ -752,10 +758,24 @@ ensure_source() {
       branch="$(git -C "$INSTALL_DIR" branch --show-current 2>/dev/null || true)"
       changes="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)"
       if [ "$UPGRADE" -eq 1 ]; then
-        # An upgrade must bring the checkout to the latest main.
-        [ "$branch" = main ] ||           die "Checkout is on branch '$branch', not main — switch to main and rerun with --upgrade."
-        [ -z "$changes" ] ||           die "Checkout has uncommitted changes — commit or stash them, then rerun with --upgrade."
-        ( cd "$INSTALL_DIR" && GIT_TERMINAL_PROMPT=0 git pull --ff-only </dev/null >/dev/null 2>&1 ) &&           ok "Pulled the latest Sushi" ||           die "Could not pull the latest Sushi — fix conflicts and rerun with --upgrade."
+        if [ "$branch" != main ] || [ -n "$changes" ]; then
+          if [ "$UPGRADE_EXPLICIT" -eq 1 ]; then
+            # An explicit --upgrade must bring the checkout to the latest
+            # main, so refuse to guess what to do with local changes.
+            [ "$branch" = main ] || die "Checkout is on branch '$branch', not main — switch to main and rerun with --upgrade."
+            die "Checkout has uncommitted changes — commit or stash them, then rerun with --upgrade."
+          fi
+          # Duplicate install (plain re-run): reuse the local copy as-is
+          # instead of dying. The changes may be the user's own tweaks or
+          # leftovers of a previous run; either way the install can proceed
+          # and only the pull is skipped. Show what is dirty so it is not a
+          # surprise, and point at --upgrade for the strict path.
+          warn "Checkout is not a clean main branch; using the local copy without pulling. Review it before upgrading."
+          [ -n "$changes" ] && printf '%s\n' "$changes" | sed 's/^/    /' >&2
+          warn "To pull the latest source instead, commit or stash those changes and rerun with --upgrade."
+        else
+          ( cd "$INSTALL_DIR" && GIT_TERMINAL_PROMPT=0 git pull --ff-only </dev/null >/dev/null 2>&1 ) && ok "Pulled the latest Sushi" || die "Could not pull the latest Sushi — fix conflicts and rerun with --upgrade."
+        fi
       elif [ "$branch" != main ] || [ -n "$changes" ]; then
         warn "Checkout is not a clean main branch; using it without pulling. Review it before upgrading."
       else

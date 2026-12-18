@@ -16,5 +16,6 @@ const workspace = readFileSync("src/components/SushiWorkspace.tsx", "utf8");
 assert.match(nav, /onOpen\(entry, "ssh", true\)/);
 assert.match(workspace, /wanted === "ssh" && !duplicate/);
 assert.match(workspace, /selectActiveTab\(existing.id\)/);
-assert.match(workspace, /Duplicate SSH session for/);
+assert.match(nav, /Duplicate SSH session for/);
+assert.doesNotMatch(workspace, /Duplicate SSH session for/);
 console.log("Open and duplicate SSH tab tests passed.");

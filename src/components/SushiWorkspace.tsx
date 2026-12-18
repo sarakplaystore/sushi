@@ -3,7 +3,6 @@
 import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import {
   Terminal,
-  CopyPlus,
   FolderKanban,
   Monitor,
   Plus,
@@ -2880,17 +2879,6 @@ export function SushiWorkspace() {
                     {tab.protocol}
                   </span>
                 </button>
-                {tab.protocol === "ssh" && (
-                  <button
-                    type="button"
-                    onClick={() => openSessionTab(tab.profile, "ssh", tab.initialPath)}
-                    className="rounded p-0.5 text-slate-500 hover:bg-white/10 hover:text-emerald-300"
-                    aria-label={`Duplicate SSH session for ${tab.title}`}
-                    title="Open a new, independent SSH session"
-                  >
-                    <CopyPlus className="h-3 w-3" />
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={(e) => closeSessionTab(tab.id, e)}

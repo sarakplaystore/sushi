@@ -3,6 +3,7 @@
 import { useMemo, useRef } from "react";
 import {
   CopyPlus,
+  Folder,
   FolderKanban,
   Monitor,
   Pencil,
@@ -182,8 +183,14 @@ export function HostNavList({
           Object.entries(grouped).map(([groupName, groupItems]) => (
             <div key={groupName} className="space-y-1">
               {groupName && (
-                <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                  {groupName}
+                <div className="flex min-w-0 items-start gap-2 px-2 py-1 text-slate-200">
+                  <Folder aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-slate-400">
+                      {groupName === "Servers" && groupItems.some((entry) => !entry.group?.trim()) ? "Hosts" : "Folder"}
+                    </div>
+                    <div className="break-words text-sm font-semibold leading-snug">{groupName}</div>
+                  </div>
                 </div>
               )}
               {groupItems.map((entry) => (

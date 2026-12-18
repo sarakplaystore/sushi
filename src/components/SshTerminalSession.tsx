@@ -48,6 +48,7 @@ import {
   shareManagementHeaders,
   shareManagementUrl,
 } from "@/lib/client/shared-ssh";
+import { TerminalToolbar } from "./TerminalToolbar";
 import { ShareSessionModal, type ShareStartOptions } from "./ShareSessionModal";
 import { DEFAULT_TERMINAL_FONT_SIZE, TerminalFontSizeControl } from "./TerminalFontSizeControl";
 import { normalizeShareGateway } from "@/lib/share-gateway";
@@ -2924,7 +2925,11 @@ export function SshTerminalSession({
       }}
     >
       {/* Session Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-white/8 bg-[#0f131b] px-2.5 py-1.5 sm:gap-2 sm:px-4 sm:py-2">
+      <TerminalToolbar id={`ssh-toolbar-${tabId}`} onToggle={() => {
+        setShowSearch(false);
+        setShowSnippets(false);
+        setShowThemes(false);
+      }}>
         <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2.5">
           <span
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
@@ -3398,7 +3403,7 @@ export function SshTerminalSession({
             </span>
           </button>
         </div>
-      </div>
+      </TerminalToolbar>
 
       {bgStopNote && (
         <div

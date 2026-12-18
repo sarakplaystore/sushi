@@ -2,6 +2,7 @@
 
 import { useMemo, useRef } from "react";
 import {
+  CopyPlus,
   FolderKanban,
   Monitor,
   Pencil,
@@ -39,7 +40,7 @@ export interface HostNavListProps {
   /** Search box ref, so ⌘K / Ctrl+K can focus it wherever the list is rendered. */
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
   /** Opens a merged host, optionally on a specific protocol. */
-  onOpen: (entry: UnifiedHost, protocol?: ProtocolType) => void;
+  onOpen: (entry: UnifiedHost, protocol?: ProtocolType, duplicate?: boolean) => void;
   /** Edit the machine / this connection (also where host removal lives). */
   onEdit: (entry: UnifiedHost) => void;
   /** Opens the "new connection" dialog (shown next to search). */
@@ -312,6 +313,17 @@ function HostRow({
       <div className="flex shrink-0 items-center gap-0.5">
         {/* Every protocol is one tap away on the same row. On a phone the SSH / SFTP
             buttons are always visible (no hover to reveal them). */}
+        {protocols.includes("ssh") && activeProtocols.has("ssh") && (
+          <button
+            type="button"
+            onClick={() => onOpen(entry, "ssh", true)}
+            className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-emerald-300"
+            aria-label={`Duplicate SSH session for ${entry.name}`}
+            title="Open a new, independent SSH session"
+          >
+            <CopyPlus className="h-3 w-3" />
+          </button>
+        )}
         {protocols.includes("rdp") && (
           <button
             type="button"

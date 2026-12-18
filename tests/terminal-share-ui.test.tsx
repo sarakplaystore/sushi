@@ -23,6 +23,7 @@ async function main() {
   globals.IS_REACT_ACT_ENVIRONMENT = true;
   const { createRoot } = await import("react-dom/client");
   const { TerminalFontSizeControl, DEFAULT_TERMINAL_FONT_SIZE } = await import("../src/components/TerminalFontSizeControl");
+  const { TerminalToolbar } = await import("../src/components/TerminalToolbar");
   const { SshTerminalSession } = await import("../src/components/SshTerminalSession");
   const { SharedTerminalSession } = await import("../src/components/SharedTerminalSession");
   const { ShareSessionModal } = await import("../src/components/ShareSessionModal");
@@ -31,6 +32,21 @@ async function main() {
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   try {
+    let toggleCount = 0;
+    await act(async () => { root.render(<TerminalToolbar id="test-toolbar" onToggle={() => { toggleCount++; }}><button>Open SFTP</button></TerminalToolbar>); await flush(); });
+    const toolbarButton = container.querySelector<HTMLButtonElement>('button[aria-controls="test-toolbar"]')!;
+    const toolbar = container.querySelector<HTMLElement>("#test-toolbar")!;
+    assert.equal(toolbarButton.getAttribute("aria-expanded"), "true");
+    assert(!toolbar.classList.contains("hidden"));
+    await act(async () => { toolbarButton.click(); await flush(); });
+    assert.equal(toolbarButton.getAttribute("aria-expanded"), "false");
+    assert.equal(toolbarButton.textContent, "Show tools");
+    assert(toolbar.classList.contains("hidden"));
+    await act(async () => { toolbarButton.click(); await flush(); });
+    assert.equal(toolbarButton.getAttribute("aria-expanded"), "true");
+    assert(!toolbar.classList.contains("hidden"));
+    assert.equal(toggleCount, 2);
+
     function FontHarness() {
       const [size, setSize] = useState(DEFAULT_TERMINAL_FONT_SIZE);
       return <TerminalFontSizeControl size={size} setSize={setSize} />;
@@ -55,6 +71,7 @@ async function main() {
       profile={{ id: "p", name: "fixture", protocol: "ssh", host: "example.test", port: 22, username: "alice", authMethod: "password", createdAt: 1, updatedAt: 1 }}
       isActive wsAvailable gatewaySettings={{ gatewayUrl: "", gatewayToken: "" }} snippets={[]}
       onOpenCompanionSftp={() => {}} onOpenRdp={() => {}} onOpenGatewayModal={() => {}} />);
+    assert.match(html, /aria-controls="ssh-toolbar-fixture-tab" aria-expanded|aria-expanded="true" aria-controls="ssh-toolbar-fixture-tab"/, "the SSH session exposes its toolbar toggle");
     assert.match(html, /aria-label="Terminal font size"[\s\S]*?>12<\/span>/,
       "the actual terminal starts at the shared default, not only the test harness");
     const guestHtml = renderToStaticMarkup(<SharedTerminalSession shareId="hostshare123" />);

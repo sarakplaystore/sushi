@@ -1,5 +1,6 @@
 "use client";
 
+import { isRebootCommand, RebootInputTracker, REBOOT_RECONNECT_WINDOW_MS } from "@/lib/client/reboot-reconnect";
 import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import {
   RotateCw,
@@ -645,6 +646,11 @@ export function SshTerminalSession({
   /** The resumed command is being followed; its log tail is redrawn here. */
   const [trackingRun, setTrackingRun] = useState(false);
   const [connectSeq, setConnectSeq] = useState(0);
+  // Only reconnect as a fresh shell after a recently requested reboot, never on
+  // ordinary logout or an ambiguous saved-terminal failure.
+  const rebootRequestedAtRef = useRef(0);
+  const rebootPending = () => rebootRequestedAtRef.current > 0 &&
+    Date.now() - rebootRequestedAtRef.current < REBOOT_RECONNECT_WINDOW_MS;
   /** The failure that ended the session; null while the session is healthy. */
   const [connectFailure, setConnectFailure] = useState<SshConnectFailure | null>(
     null
@@ -1802,6 +1808,16 @@ export function SshTerminalSession({
           return;
         }
 
+        if (isRebootCommand(rawCmd) && result.exitCode === 0 && !SUDO_WRONG_PASSWORD_RE.test(result.output)) {
+          // Serverless commands have no persistent PTY to lose. Probe again after
+          // the host has had time to go down, then use the normal retry loop.
+          sessionLost = true;
+          setStatus("disconnected");
+          term.writeln("\r\n\x1b[33mReboot requested. Reconnecting shortly…\x1b[0m");
+          setRetryIn(SSH_RETRY_DELAY_SECONDS);
+          return;
+        }
+
         // A normal (with-timeout) command that returned is over. In no-timeout mode
         // the lack of a META marker means it is still running on the host instead.
         if (!noTimeoutRef.current) {
@@ -2021,6 +2037,7 @@ export function SshTerminalSession({
       }
 
       // Handle user keystrokes across both WS and Serverless modes
+      const rebootInput = new RebootInputTracker();
       const handleTermData = (data: string) => {
         // A failed connection is not a shell: keys are dropped, so nothing gets
         // echoed under the error message (`ubuntu@host:~$ sudo su`). While the shell
@@ -2030,6 +2047,8 @@ export function SshTerminalSession({
           if (!ptyReadyRef.current) return;
           const ws = wsRef.current;
           if (ws && ws.readyState === WebSocket.OPEN) {
+            if (rebootInput.feed(data)) rebootRequestedAtRef.current = Date.now();
+            if (data.includes("\x03")) rebootRequestedAtRef.current = 0;
             ws.send(JSON.stringify({ type: "input", data }));
           }
           return;
@@ -2368,7 +2387,9 @@ export function SshTerminalSession({
                 ? "Disconnected. Reattaching to the same saved terminal; it may still be running on the gateway."
                 : heldId
                   ? "Disconnected. Reconnect to check the same saved terminal; it may still be running on the gateway."
-                  : "Disconnected. This terminal was not confirmed as saved for reattachment."
+                  : rebootPending()
+                    ? "Reboot requested. Reconnecting with a new SSH session shortly."
+                    : "Disconnected. This terminal was not confirmed as saved for reattachment."
             );
             if (heldId) {
               term.writeln(
@@ -2379,7 +2400,7 @@ export function SshTerminalSession({
             }
             // Held terminals reconnect by themselves: the gateway still owns the
             // shell, so waking this device resumes it without a click.
-            if (canAutoResume) setRetryIn(SSH_RETRY_DELAY_SECONDS);
+            if (canAutoResume || (!heldId && rebootPending())) setRetryIn(SSH_RETRY_DELAY_SECONDS);
           }
           setSharedInfo(null);
           setSharePasscode(null);
@@ -2454,6 +2475,7 @@ export function SshTerminalSession({
                 return;
               }
               openedReady = true;
+              if (!savedPty) rebootRequestedAtRef.current = 0;
               connectingRef.current = false;
               ptyReadyRef.current = true;
               setStatus("connected");
@@ -2546,6 +2568,20 @@ export function SshTerminalSession({
               );
             } else if (msg.type === "error") {
               lastServerError = String(msg.message || "");
+              if (savedPty && !openedReady && msg.code === "RESUME_NOT_FOUND" && rebootPending()) {
+                // The gateway confirmed the old shell is gone. Only now may a
+                // reboot open a new one; other resume failures remain fail-closed.
+                if (forgetRetainedPty(tabId, savedPty.sessionId)) {
+                  ptySessionIdRef.current = null;
+                  setStatus("disconnected");
+                  setRetryIn(SSH_RETRY_DELAY_SECONDS);
+                } else {
+                  failConnectRef.current("Could not update browser storage; the saved terminal was not forgotten.");
+                }
+                fellBack = true;
+                ws.close();
+                return;
+              }
               if (savedPty && !openedReady) {
                 // Never fall back to a new serverless shell on a resume failure.
                 setResumeProblem(true);
@@ -2565,8 +2601,13 @@ export function SshTerminalSession({
               ptyReadyRef.current = false;
               clearPtyControlTimer();
               const id = ptySessionIdRef.current;
-              if (id && !forgetRetainedPty(tabId, id)) {
+              const forgotten = !id || forgetRetainedPty(tabId, id);
+              if (!forgotten) {
                 setPtyRetentionError("The terminal ended, but browser storage could not be updated; a stale saved entry may remain.");
+              }
+              if (forgotten && rebootPending()) {
+                term.writeln("\r\n\x1b[33mReboot requested. Reconnecting shortly…\x1b[0m");
+                setRetryIn(SSH_RETRY_DELAY_SECONDS);
               }
               ptySessionIdRef.current = null;
               setPtyRetention("off");
@@ -2612,6 +2653,7 @@ export function SshTerminalSession({
             setShareBusy(false);
             setShareError("The terminal disconnected before sharing could start.");
           }
+          if (savedPty && fellBack) return;
           if (savedPty) {
             setResumeProblem(true);
             setPtyRetention("unconfirmed");
@@ -2756,6 +2798,7 @@ export function SshTerminalSession({
     }
     // Close the resume task: cancel a pending auto-reattach countdown…
     setRetryIn(null);
+    rebootRequestedAtRef.current = 0;
     // …and a pending "go back to my command" takeover for this tab.
     resumeRunRef.current = null;
     publishRun(null);

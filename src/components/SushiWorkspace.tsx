@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import {
   Terminal,
+  CopyPlus,
   FolderKanban,
   Monitor,
   Plus,
@@ -84,6 +85,7 @@ import {
   resolveHostDeepLink,
   unifiedHostKey,
 } from "@/lib/client/unified-hosts";
+import { findOpenSshTab } from "@/lib/client/open-ssh-tab";
 import { workspaceDeepLinkFromSearch } from "@/lib/client/all-hosts";
 import {
   applyIdentityChange,
@@ -2277,9 +2279,18 @@ export function SushiWorkspace() {
    * explicit profile when the vault has it, otherwise the derived RDP companion.
    */
   const openUnifiedHost = useCallback(
-    (entry: UnifiedHost, protocol?: ProtocolType) => {
+    (entry: UnifiedHost, protocol?: ProtocolType, duplicate = false) => {
       setMobileSidebarOpen(false);
       const wanted: ProtocolType = protocol ?? (entry.protocols.ssh ? "ssh" : entry.available[0] ?? "ssh");
+      // The green badge denotes an open tab, even if its transport is reconnecting.
+      // Revisit it by default; an explicit duplicate always starts a fresh shell.
+      if (wanted === "ssh" && !duplicate) {
+        const existing = findOpenSshTab(tabsRef.current, entry, activeTabIdRef.current);
+        if (existing) {
+          selectActiveTab(existing.id);
+          return;
+        }
+      }
       const saved = entry.protocols[wanted];
       if (saved) {
         openSessionTab(saved);
@@ -2299,7 +2310,7 @@ export function SushiWorkspace() {
       }
       openSessionTab(entry.primary);
     },
-    [openSessionTab]
+    [openSessionTab, selectActiveTab]
   );
   useEffect(() => {
     openUnifiedHostRef.current = openUnifiedHost;
@@ -2560,7 +2571,7 @@ export function SushiWorkspace() {
                   onProtocolFilterChange={setProtocolFilter}
                   search={hostSearch}
                   onSearchChange={setHostSearch}
-                  onOpen={(entry, protocol) => openUnifiedHost(entry, protocol)}
+                  onOpen={(entry, protocol, duplicate) => openUnifiedHost(entry, protocol, duplicate)}
                   onEdit={handleEditHost}
                   activeHostKeysByProtocol={activeHostKeysByProtocol}
                   onCreateFolder={createHostFolder}
@@ -2575,7 +2586,7 @@ export function SushiWorkspace() {
               search={hostSearch}
               onSearchChange={setHostSearch}
               searchInputRef={searchInputRef}
-              onOpen={(entry, protocol) => openUnifiedHost(entry, protocol)}
+              onOpen={(entry, protocol, duplicate) => openUnifiedHost(entry, protocol, duplicate)}
               onEdit={handleEditHost}
               activeHostKeysByProtocol={activeHostKeysByProtocol}
               onCreateFolder={createHostFolder}
@@ -2869,6 +2880,17 @@ export function SushiWorkspace() {
                     {tab.protocol}
                   </span>
                 </button>
+                {tab.protocol === "ssh" && (
+                  <button
+                    type="button"
+                    onClick={() => openSessionTab(tab.profile, "ssh", tab.initialPath)}
+                    className="rounded p-0.5 text-slate-500 hover:bg-white/10 hover:text-emerald-300"
+                    aria-label={`Duplicate SSH session for ${tab.title}`}
+                    title="Open a new, independent SSH session"
+                  >
+                    <CopyPlus className="h-3 w-3" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={(e) => closeSessionTab(tab.id, e)}
@@ -3743,7 +3765,7 @@ export function SushiWorkspace() {
                   onProtocolFilterChange={setProtocolFilter}
                   search={hostSearch}
                   onSearchChange={setHostSearch}
-                  onOpen={(entry, protocol) => openUnifiedHost(entry, protocol)}
+                  onOpen={(entry, protocol, duplicate) => openUnifiedHost(entry, protocol, duplicate)}
                   onEdit={handleEditHost}
                   onNewHost={() => {
                     setEditingProfile(null);

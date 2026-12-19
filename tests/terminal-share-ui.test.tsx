@@ -37,10 +37,13 @@ async function main() {
     const toolbarButton = container.querySelector<HTMLButtonElement>('button[aria-controls="test-toolbar"]')!;
     const toolbar = container.querySelector<HTMLElement>("#test-toolbar")!;
     assert.equal(toolbarButton.getAttribute("aria-expanded"), "true");
+    assert.equal(toolbarButton.getAttribute("aria-label"), "Hide terminal tools");
+    assert.equal(toolbarButton.textContent, "");
     assert(!toolbar.classList.contains("hidden"));
     await act(async () => { toolbarButton.click(); await flush(); });
     assert.equal(toolbarButton.getAttribute("aria-expanded"), "false");
-    assert.equal(toolbarButton.textContent, "Show tools");
+    assert.equal(toolbarButton.getAttribute("aria-label"), "Show terminal tools");
+    assert.equal(toolbarButton.textContent, "");
     assert(toolbar.classList.contains("hidden"));
     await act(async () => { toolbarButton.click(); await flush(); });
     assert.equal(toolbarButton.getAttribute("aria-expanded"), "true");

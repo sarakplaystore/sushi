@@ -93,6 +93,7 @@ import {
   siblingsOf,
 } from "@/lib/client/host-consistency";
 import { HostNavList } from "./HostNavList";
+import { BroadcastCommandModal } from "./BroadcastCommandModal";
 import { AllHostsPage } from "./AllHostsPage";
 import { useIsPhoneViewport, useMobileHome } from "@/lib/client/mobile-home";
 import { HostProfileModal } from "./HostProfileModal";
@@ -324,7 +325,9 @@ export function SushiWorkspace() {
   });
   const [openSshFolderId, setOpenSshFolderId] = useState<string | null>(null);
   const draggedSshTabIdRef = useRef<string | null>(null);
-  const [broadcastCommand, setBroadcastCommand] = useState<{ id: number; command: string } | null>(null);
+  const [broadcastCommand, setBroadcastCommand] = useState<{ id: number; command: string; tabIds: string[] } | null>(null);
+  const [broadcastModalOpen, setBroadcastModalOpen] = useState(false);
+  const broadcastSequenceRef = useRef(0);
   const [activeTabId, setActiveTabId] = useState<string>("launchpad");
 
   // ---------------------------------------------------------------------------
@@ -3775,7 +3778,12 @@ export function SushiWorkspace() {
             )}
           </div>
 
-          {/* Mounted Protocol Session Views (stay alive across tab switches!) */}
+          <BroadcastCommandModal open={broadcastModalOpen} tabs={tabs} onClose={() => setBroadcastModalOpen(false)} onSend={(command, tabIds) => {
+        setBroadcastCommand({ id: ++broadcastSequenceRef.current, command, tabIds });
+        setBroadcastModalOpen(false);
+      }} />
+
+                {/* Mounted Protocol Session Views (stay alive across tab switches!) */}
           {tabs.map((tab) => {
             // The All-hosts list covers the stage: sessions stay mounted (alive)
             // but none is active while it is shown, exactly like the launchpad.
@@ -3807,13 +3815,11 @@ export function SushiWorkspace() {
                     onRunChange={(run) => handleRunUpdated(run, tab.id)}
                     onBackgroundStopped={() => clearHostResumableRuns(tab.profile)}
                     resumeRun={tabResumes[tab.id] ?? null}
-                    broadcastCommand={broadcastCommand}
-                    onBroadcastCommand={() => {
-                      const command = window.prompt("Command to run in all open SSH sessions:");
-                      if (command?.trim()) setBroadcastCommand({ id: Date.now(), command: command.trim() });
-                    }}
+                    broadcastCommand={broadcastCommand?.tabIds.includes(tab.id) ? broadcastCommand : null}
+                    onBroadcastCommand={() => setBroadcastModalOpen(true)}
                     onCheckAllSshStatus={() => setBroadcastCommand({
-                      id: Date.now(),
+                      id: ++broadcastSequenceRef.current,
+                      tabIds: tabsRef.current.filter((item) => item.protocol === "ssh").map((item) => item.id),
                       command: "printf '\\n--- BASIC HOST STATUS ---\\n'; printf 'Host: '; hostname; printf '\\nOS: '; (grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null || uname -s); printf 'Kernel: '; uname -r; printf 'Architecture: '; uname -m; printf '\\nUptime: '; uptime; printf 'CPU cores: '; (nproc 2>/dev/null || getconf _NPROCESSORS_ONLN); printf '\\nRAM:\\n'; (free -h 2>/dev/null || head -5 /proc/meminfo); printf '\\nDisk space (/):\\n'; df -hP /"
                     })}
                     onCloseAllSsh={() => {

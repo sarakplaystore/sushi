@@ -39,6 +39,8 @@ async function main() {
     assert.equal(toolbarButton.getAttribute("aria-expanded"), "true");
     assert.equal(toolbarButton.getAttribute("aria-label"), "Hide terminal tools");
     assert.equal(toolbarButton.textContent, "");
+    assert(toolbarButton.className.includes("absolute bottom-1.5 right-2.5"), "the toggle stays at the bottom right");
+    assert(toolbar.className.includes("pr-10"), "toolbar controls reserve space for the toggle");
     assert(!toolbar.classList.contains("hidden"));
     await act(async () => { toolbarButton.click(); await flush(); });
     assert.equal(toolbarButton.getAttribute("aria-expanded"), "false");

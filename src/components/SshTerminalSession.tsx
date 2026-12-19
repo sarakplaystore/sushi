@@ -3355,7 +3355,7 @@ export function SshTerminalSession({
             type="button"
             onClick={() => onBroadcastCommand?.()}
             className="flex items-center gap-1 rounded-lg border border-[#ff6b57]/30 bg-[#ff6b57]/10 px-2.5 py-1 text-xs text-[#ff9a8b] transition hover:bg-[#ff6b57]/20"
-            title="Run a command in every open SSH terminal"
+            title="Choose SSH sessions to run a command"
           >
             <Cpu className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Broadcast command</span>

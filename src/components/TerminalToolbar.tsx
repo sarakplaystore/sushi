@@ -17,11 +17,11 @@ export function TerminalToolbar({ id, children, onToggle }: {
         onClick={() => { setVisible((value) => !value); onToggle?.(); }}
         aria-expanded={visible}
         aria-controls={id}
-        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-xs text-slate-200 hover:bg-white/10"
+        aria-label={visible ? "Hide terminal tools" : "Show terminal tools"}
+        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-sky-400"
         title={visible ? "Hide terminal tools" : "Show terminal tools"}
       >
         {visible ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-        {visible ? "Hide tools" : "Show tools"}
       </button>
       <div id={id} className={visible ? "flex min-w-0 flex-1 flex-wrap items-center justify-between gap-1.5 sm:gap-2" : "hidden"}>
         {children}

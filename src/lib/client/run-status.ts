@@ -9,8 +9,8 @@ import { getAuthHeaders, resolveGatewayHttpBase, type GatewaySettings } from "./
  * whether it is alive and returns the log tail — that is what lets a reopened session
  * (or the "go back?" prompt) show where the command got to without re-running it.
  *
- * Prefers the attached VPS gateway, exactly like the other exec helpers: on Vercel the
- * gateway is the machine that can actually reach the host.
+ * Uses the same origin as the serverless exec and key-delivery routes, so a saved
+ * gateway setting cannot redirect a run probe to a different server.
  */
 
 export interface RunStatusResult {
@@ -25,6 +25,16 @@ export interface RunStatusResult {
   /** Plain-text last lines, for a one-glance preview. */
   preview: string[];
   error?: string;
+}
+
+/** Select new bytes from a bounded log snapshot, even when the tail window slides. */
+export function newRunLogOutput(output: string, logBytes: number, previousBytes: number): { text: string; missed: boolean } {
+  const added = logBytes >= previousBytes ? logBytes - previousBytes : logBytes;
+  const tail = new TextEncoder().encode(output);
+  return {
+    text: added > 0 ? new TextDecoder().decode(tail.slice(Math.max(0, tail.length - added))) : "",
+    missed: added > tail.length,
+  };
 }
 
 export interface RunStatusTarget {
@@ -53,8 +63,7 @@ export async function fetchRunStatus(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15000);
   try {
-    const apiBase = resolveGatewayHttpBase(settings.gatewayUrl);
-    const res = await fetch(apiBase ? `${apiBase}/api/ssh/exec/run` : "/api/ssh/exec/run", {
+    const res = await fetch("/api/ssh/exec/run", {
       method: "POST",
       headers: getAuthHeaders(settings),
       signal: controller.signal,

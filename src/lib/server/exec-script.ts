@@ -390,7 +390,7 @@ export function buildRunStatusScript({
   if (log && isRunLogPath(log)) {
     const quoted = shellQuote(log);
     lines.push(
-      `if [ -f ${quoted} ]; then echo "SUSHI_LOG_BYTES=$(wc -c < ${quoted} 2>/dev/null | tr -d ' ')"; echo SUSHI_LOG_START; tail -c ${bytes} ${quoted} 2>/dev/null; echo; echo SUSHI_LOG_END; else echo "SUSHI_LOG_BYTES=-1"; fi`
+      `if [ -f ${quoted} ]; then __sushi_log_bytes=$(wc -c < ${quoted} 2>/dev/null | tr -d ' '); echo "SUSHI_LOG_BYTES=$__sushi_log_bytes"; echo SUSHI_LOG_START; head -c "$__sushi_log_bytes" ${quoted} 2>/dev/null | tail -c ${bytes}; echo; echo SUSHI_LOG_END; else echo "SUSHI_LOG_BYTES=-1"; fi`
     );
   } else {
     lines.push(`echo "SUSHI_LOG_BYTES=-1"`);

@@ -120,7 +120,7 @@ import {
   type SshConnectFailure,
 } from "@/lib/client/ssh-retry";
 import { SshConnectErrorCard } from "@/components/SshConnectErrorCard";
-import { fetchRunStatus, stopHostBackgroundProcesses } from "@/lib/client/run-status";
+import { fetchRunStatus, newRunLogOutput, stopHostBackgroundProcesses } from "@/lib/client/run-status";
 import type { ResumableRun } from "@/lib/client/session-resume";
 import { TranslatePanel } from "@/components/TranslatePanel";
 
@@ -644,6 +644,7 @@ export function SshTerminalSession({
   const currentRunRef = useRef<ResumableRun | null>(null);
   /** True while the tab is showing the log of a run it did not start. */
   const [reattached, setReattached] = useState(false);
+  const runLogBytesRef = useRef(0);
   /** The resumed command is being followed; its log tail is redrawn here. */
   const [trackingRun, setTrackingRun] = useState(false);
   const [connectSeq, setConnectSeq] = useState(0);
@@ -1340,8 +1341,8 @@ export function SshTerminalSession({
         passphrase: profile.passphrase,
       };
       const label = `${run.profile.username}@${run.profile.host}`;
-      setReattached(true);
       setTrackingRun(run.running);
+      runLogBytesRef.current = 0;
       currentRunRef.current = run;
       setCurrentRun(run);
       onRunChange?.(run);
@@ -1363,6 +1364,7 @@ export function SshTerminalSession({
         : null;
 
       if (status?.ok) {
+        runLogBytesRef.current = Math.max(0, status.logBytes);
         if (status.output) {
           term.writeln("\x1b[90m── output so far (from the run log on the host) ──\x1b[0m");
           term.write(status.output.replace(/\r?\n/g, "\r\n"));
@@ -1392,13 +1394,14 @@ export function SshTerminalSession({
         term.writeln(
           `\x1b[33m● could not read the run log${status?.error ? `: ${status.error}` : ""}. The command may have finished or the host is unreachable.\x1b[0m`
         );
-        setTrackingRun(false);
-        if (run.keyChannel) {
-          keyChannelRef.current = null;
-          setKeyChannelActive(false);
+        // A failed probe says nothing about whether the command is still alive.
+        // Keep its input channel and retry rather than silently abandoning it.
+        if (!run.running) {
+          setTrackingRun(false);
+          writePrompt(term);
         }
-        writePrompt(term);
       }
+      if (run.running && (!status?.ok || status.running)) setReattached(true);
     },
     [gatewaySettings, onRunChange, profile, updateRun, writePrompt]
   );
@@ -1410,7 +1413,7 @@ export function SshTerminalSession({
   useEffect(() => {
     if (!reattached || !currentRun || modeRef.current !== "serverless") return;
     let stopped = false;
-    let printed = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let misses = 0;
     const credentials: ConnectionCredentials = {
       host: profile.host,
@@ -1426,26 +1429,27 @@ export function SshTerminalSession({
       const run = currentRunRef.current;
       if (stopped || !run || !run.keyChannel) return;
       const status = await fetchRunStatus(
-        { credentials, keyChannel: run.keyChannel, runLog: run.runLog },
+        { credentials, keyChannel: run.keyChannel, runLog: run.runLog, tailBytes: 256 * 1024 },
         gatewaySettings,
         { timeoutMs: 12000 }
       );
       if (stopped) return;
       if (!status.ok) {
-        // A single failed poll is not an ending; three in a row is.
         misses += 1;
-        if (misses >= 3) {
-          setTrackingRun(false);
-          setReattached(false);
-          return;
-        }
+        if (misses === 1) termRef.current?.writeln("\r\n\x1b[33m● Log connection interrupted; retrying. The command may still be running.\x1b[0m");
+        timer = setTimeout(() => void tick(), Math.min(30000, 4000 * misses));
         return;
       }
+      if (misses) termRef.current?.writeln("\r\n\x1b[90m● Log connection restored.\x1b[0m");
       misses = 0;
-      if (status.output.length > printed) {
-        const fresh = status.output.slice(printed);
-        printed = status.output.length;
-        termRef.current?.write(fresh.replace(/\r?\n/g, "\r\n"));
+      if (status.logExists) {
+        const previous = runLogBytesRef.current;
+        const fresh = newRunLogOutput(status.output, status.logBytes, previous);
+        if (fresh.missed) {
+          termRef.current?.writeln("\r\n\x1b[33m● Some output exceeded the live log window; the full log remains on the host.\x1b[0m");
+        }
+        if (fresh.text) termRef.current?.write(fresh.text.replace(/\r?\n/g, "\r\n"));
+        runLogBytesRef.current = status.logBytes;
       }
       if (!status.running) {
         setTrackingRun(false);
@@ -1458,15 +1462,22 @@ export function SshTerminalSession({
         if (t) writePrompt(t);
         return;
       }
+      timer = setTimeout(() => void tick(), 4000);
     };
 
-    const timer = setInterval(() => void tick(), 4000);
     void tick();
     return () => {
       stopped = true;
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
     };
   }, [gatewaySettings, profile, reattached, updateRun, writePrompt]);
+
+  // When a no-timeout stream ends, immediately resume its host log in this tab.
+  useEffect(() => {
+    if (!detachedRun || running || reattached || !currentRun?.running || !termRef.current) return;
+    setDetachedRun(null);
+    void attachToRun(termRef.current, currentRun);
+  }, [attachToRun, currentRun, detachedRun, reattached, running]);
 
   /** Stops following a reattached run without touching the command on the host. */
   const stopTrackingRun = useCallback(() => {

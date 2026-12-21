@@ -326,3 +326,34 @@ console.log("Resumable run + recent host tests passed.");
 
   console.log("Resumable run history (localStorage) tests passed.");
 }
+
+// Sliding tails must follow byte counts, not string lengths (including UTF-8).
+{
+  const { newRunLogOutput } = require("../src/lib/client/run-status") as typeof import("../src/lib/client/run-status");
+  assert.deepEqual(newRunLogOutput("oldénew", 8, 5), { text: "new", missed: false });
+  assert.deepEqual(newRunLogOutput("cdef", 6, 4), { text: "ef", missed: false });
+  assert.deepEqual(newRunLogOutput("tail", 100, 2), { text: "tail", missed: true });
+  assert.deepEqual(newRunLogOutput("new", 3, 100), { text: "new", missed: false });
+}
+
+// The status probe uses the same origin as the original serverless exec, even when
+// a separate gateway is configured; otherwise it can fail gateway authentication.
+void (async () => {
+  const { fetchRunStatus } = await import("../src/lib/client/run-status");
+  const originalFetch = globalThis.fetch;
+  let requested = "";
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    requested = String(input);
+    return new Response(JSON.stringify({ ok: true, running: true, logExists: true, logBytes: 3, output: "abc" }));
+  }) as typeof fetch;
+  try {
+    const status = await fetchRunStatus(
+      { credentials: { host: "example.com", port: 22, username: "user", authMethod: "password" }, runLog: "/tmp/.sushi-run-0123456789abcdef.log" },
+      { gatewayUrl: "https://gateway.example", gatewayToken: "test" }
+    );
+    assert.equal(requested, "/api/ssh/exec/run");
+    assert.equal(status.output, "abc");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+})().catch((error) => { console.error(error); process.exitCode = 1; });

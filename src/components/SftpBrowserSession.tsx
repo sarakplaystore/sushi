@@ -7,7 +7,7 @@ import {
   FileText,
   FileCode2,
   Link2,
-  ArrowUp,
+  ArrowLeft,
   RotateCw,
   Upload,
   FolderPlus,
@@ -881,9 +881,10 @@ export function SftpBrowserSession({
               onClick={navigateParent}
               disabled={!cwd || cwd === "/"}
               className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white disabled:opacity-35"
-              title="Up to parent directory"
+              aria-label="Go back to parent directory"
+              title="Go back to parent directory"
             >
-              <ArrowUp className="h-3.5 w-3.5" />
+              <ArrowLeft className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"

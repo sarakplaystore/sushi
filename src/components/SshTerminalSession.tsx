@@ -69,6 +69,8 @@ import {
   supportsStreamingRequestBody,
 } from "@/lib/client/exec-stdin";
 import { getStoredSessionToken } from "@/lib/client/auth-storage";
+import { copyTextToClipboard } from "@/lib/client/clipboard";
+import { isValidIpv4, registerCopyableIpLinks } from "@/lib/client/terminal-ip-links";
 import { randomUUID } from "@/lib/client/web-crypto";
 import {
   CONFIRM_PROMPT_RE,
@@ -461,18 +463,35 @@ export function SshTerminalSession({
   }, [tabId]);
 
   // ---- stop background SSH processes on this host ---------------------------
-  /** Transient result banner of the Stop background action. */
-  const [bgStopNote, setBgStopNote] = useState<{
+  /** Transient result banner (Stop-background results, copy confirmations). */
+  const [transientNote, setTransientNote] = useState<{
     tone: "ok" | "error";
     text: string;
   } | null>(null);
   const [stoppingBgProcesses, setStoppingBgProcesses] = useState(false);
-  const bgStopNoteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showBgStopNote = useCallback((tone: "ok" | "error", text: string) => {
-    if (bgStopNoteTimer.current) clearTimeout(bgStopNoteTimer.current);
-    setBgStopNote({ tone, text });
-    bgStopNoteTimer.current = setTimeout(() => setBgStopNote(null), 6000);
+  const transientNoteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showTransientNote = useCallback((tone: "ok" | "error", text: string, durationMs = 6000) => {
+    if (transientNoteTimer.current) clearTimeout(transientNoteTimer.current);
+    setTransientNote({ tone, text });
+    transientNoteTimer.current = setTimeout(() => setTransientNote(null), durationMs);
   }, []);
+  /**
+   * Copies an IP address (highlighted in the terminal, or the header host) and
+   * confirms with the transient note.
+   */
+  const copyIpToClipboard = useCallback(async (ip: string) => {
+    const copied = await copyTextToClipboard(ip);
+    showTransientNote(
+      copied ? "ok" : "error",
+      copied
+        ? `Copied ${ip} to clipboard`
+        : `Could not copy ${ip}. Select it in the terminal and copy manually.`,
+      2500
+    );
+  }, [showTransientNote]);
+  const copyIpRef = useRef(copyIpToClipboard);
+  copyIpRef.current = copyIpToClipboard;
+
   /**
    * Stops every background SSH process and detached Sushi run on this host
    * through the gateway's exec/stop route, then clears the persisted resumable
@@ -487,7 +506,7 @@ export function SshTerminalSession({
         throw new Error(result.error || `HTTP error while stopping background processes on ${profile.host}.`);
       }
       onBackgroundStopped?.();
-      showBgStopNote(
+      showTransientNote(
         "ok",
         result.stoppedCount > 0
           ? `Stopped ${result.stoppedCount} background process${result.stoppedCount === 1 ? "" : "es"} on ${profile.host}.`
@@ -495,14 +514,14 @@ export function SshTerminalSession({
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : "Unknown error";
-      showBgStopNote("error", `Could not stop background SSH processes on ${profile.host}: ${reason}`);
+      showTransientNote("error", `Could not stop background SSH processes on ${profile.host}: ${reason}`);
     } finally {
       setStoppingBgProcesses(false);
     }
-  }, [gatewaySettings, onBackgroundStopped, profile, showBgStopNote, stoppingBgProcesses]);
+  }, [gatewaySettings, onBackgroundStopped, profile, showTransientNote, stoppingBgProcesses]);
   // The note timer must not fire after this tab is gone.
   useEffect(() => () => {
-    if (bgStopNoteTimer.current) clearTimeout(bgStopNoteTimer.current);
+    if (transientNoteTimer.current) clearTimeout(transientNoteTimer.current);
   }, []);
 
   const startSharing = useCallback(
@@ -2064,6 +2083,7 @@ export function SshTerminalSession({
     let resizeObserver: ResizeObserver | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
     let removePasteListener: (() => void) | null = null;
+    let ipLinksDisposable: { dispose(): void } | null = null;
 
     async function initSession() {
       if (!containerRef.current) return;
@@ -2126,6 +2146,11 @@ export function SshTerminalSession({
 
       containerRef.current.innerHTML = "";
       term.open(containerRef.current);
+      // Highlight bare IPv4 addresses (banner, prompt, output) as copy links:
+      // clicking one copies the address to the clipboard.
+      ipLinksDisposable = registerCopyableIpLinks(term, (ip) => {
+        void copyIpRef.current(ip);
+      });
       // Drives the "Translate" toolbar button while text is selected.
       term.onSelectionChange(() => setHasSelection(term.hasSelection()));
       try {
@@ -2389,7 +2414,7 @@ export function SshTerminalSession({
           const progress = setTimeout(() => {
             if (disposed || !connectingRef.current || connectFailureRef.current) return;
             term.writeln(
-              `\x1b[90mConnecting to ${profile.username}@${profile.host}:${profile.port}…\x1b[0m`
+              `\x1b[90mConnecting to ${profile.username}@\x1b[38;2;56;189;248m\x1b[4m${profile.host}\x1b[24m\x1b[90m:${profile.port}…\x1b[0m`
             );
           }, 600);
           // The machine-info probe starts with the shell probe instead of after it.
@@ -2408,7 +2433,7 @@ export function SshTerminalSession({
           }
 
           term.writeln(
-            `\x1b[38;2;255;107;87m● Sushi Serverless SSH Stream\x1b[0m \x1b[90m(${profile.username}@${profile.host}:${profile.port})\x1b[0m`
+            `\x1b[38;2;255;107;87m● Sushi Serverless SSH Stream\x1b[0m \x1b[90m(${profile.username}@\x1b[38;2;56;189;248m\x1b[4m${profile.host}\x1b[24m\x1b[90m:${profile.port})\x1b[0m`
           );
           const reportedCwd = (probe.output || "")
             .trim()
@@ -2449,7 +2474,7 @@ export function SshTerminalSession({
       if (shouldUseWs) {
         const wsUrl = buildWebSocketUrl("/ws/ssh", gatewaySettings);
         term.writeln(
-          `\x1b[90m${savedPty ? "Reattaching" : "Connecting"} via WebSocket PTY to ${profile.username}@${profile.host}:${profile.port}...\x1b[0m`
+          `\x1b[90m${savedPty ? "Reattaching" : "Connecting"} via WebSocket PTY to ${profile.username}@\x1b[38;2;56;189;248m\x1b[4m${profile.host}\x1b[24m\x1b[90m:${profile.port}...\x1b[0m`
         );
 
         let openedReady = false;
@@ -2888,6 +2913,7 @@ export function SshTerminalSession({
       removePasteListener?.();
       abortExecRef.current?.abort();
       wsRef.current?.close();
+      ipLinksDisposable?.dispose();
       termRef.current?.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3072,7 +3098,7 @@ export function SshTerminalSession({
           </span>
 
           <span className="font-mono-code max-w-full truncate text-xs text-slate-400">
-            {profile.username}@{profile.host}:{profile.port}
+            {profile.username}@<button type="button" onClick={() => void copyIpToClipboard(profile.host)} className="text-sky-300 underline decoration-sky-400/60 decoration-dotted underline-offset-2 transition hover:text-sky-200" title={isValidIpv4(profile.host) ? `Click to copy the IP address ${profile.host}` : `Click to copy ${profile.host}`} aria-label={`Copy ${profile.host} to clipboard`}>{profile.host}</button>:{profile.port}
           </span>
 
           {(formatOsLabel(systemInfo) || systemInfo?.provider) && (
@@ -3526,19 +3552,19 @@ export function SshTerminalSession({
         </div>
       </TerminalToolbar>
 
-      {bgStopNote && (
+      {transientNote && (
         <div
           role="status"
           className={`flex flex-wrap items-center gap-2 border-b px-4 py-1.5 text-[11px] ${
-            bgStopNote.tone === "ok"
+            transientNote.tone === "ok"
               ? "border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-100"
               : "border-rose-500/30 bg-rose-500/[0.06] text-rose-100"
           }`}
         >
-          {bgStopNote.text}
+          {transientNote.text}
           <button
             type="button"
-            onClick={() => setBgStopNote(null)}
+            onClick={() => setTransientNote(null)}
             className="ml-auto rounded border border-white/10 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:bg-white/10"
             title="Dismiss"
           >

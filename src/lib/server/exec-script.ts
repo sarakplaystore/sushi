@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { completeUtf8Length } from "./exec-stream";
 import { shellQuote } from "./ssh-client";
 
 /**
@@ -36,11 +37,11 @@ export interface ExecScriptOptions {
   /** Text piped into the command's stdin (routed through the FIFO when there is one). */
   pipedInput?: string | null;
   /**
-   * No-timeout run: the wrapper ignores SIGHUP (so closing the SSH channel — an
-   * internet blip — does not kill the command), the session is also written to a
-   * log file in /tmp, and the keystroke FIFO stays open for a day. Prompts such as
-   * `Confirm to continue? [y/n]` can then be answered long after the request that
-   * started the command is gone, via `/api/ssh/exec/keys`.
+   * No-timeout run: the command does not depend on the SSH channel that started it.
+   * It runs in a session of its own and writes to a log file in /tmp, which the
+   * request merely follows (see `buildDetachedRunner`). The keystroke FIFO stays open
+   * for as long as the command runs, so prompts such as `Confirm to continue? [y/n]`
+   * can be answered long after that request is gone, via `/api/ssh/exec/keys`.
    */
   noTimeout?: boolean | null;
   /**
@@ -147,6 +148,124 @@ export function parseKeyDeliveryResult(
   return "failed";
 }
 
+/**
+ * The part of a no-timeout run that starts the command and shows its output. Runs under
+ * the picked shell (inside sudo when elevated) with the command line as `$1` and the
+ * process ID of the script on the SSH terminal as `$2`.
+ *
+ * The command gets a session of its own and its output goes to the run log only; what
+ * the request sees is that log being followed. Ignoring SIGHUP is not enough to outlive
+ * the SSH terminal, which goes away in the middle of every install that takes longer than
+ * the platform lets a request live: sudo sends its command a SIGHUP of its own, script(1)
+ * from util-linux 2.40 on acts on it even when it is ignored, older ones give up when they
+ * cannot write to that terminal, and sudo-rs stops reading, which blocks the command.
+ * None of this reaches a process that has no connection to the terminal.
+ */
+function buildDetachedRunner(keys: string, log: string): string {
+  const worker = [
+    `trap 'rm -f ${keys}; [ -s ${log} ] || rm -f ${log}' EXIT`,
+    // The keyboard is the FIFO, and the output is the log: exactly what a terminal would
+    // show, without the header and footer of a typescript file, and written at once. The
+    // log comes first: once it exists, nobody else removes the FIFO.
+    `exec >${log} 2>&1 <${keys} || exit 1`,
+    // In a subshell, because the command would inherit an ignored SIGPIPE. Whoever is
+    // meant to read this may be gone already.
+    "(trap '' PIPE; echo started >&3) 2>/dev/null",
+    // `-e` hands on the exit code of a command line that ends the shell itself
+    // (`make || exit 3`). BusyBox has no such option.
+    "case $(script --version 2>/dev/null) in *util-linux*) __sushi_e=-e ;; *) __sushi_e= ;; esac",
+    'script -q $__sushi_e -c "$1" /dev/null 3>&-',
+    "__sushi_ec=$?",
+    // Such a command line never prints its own marker. Add it here, so that a log
+    // without one always means that the run was cut off.
+    `tail -c 4096 ${log} | grep -q 'SUSHI_META;[0-9]' || printf '\\n\\033]777;SUSHI_META;%s;\\007' "$__sushi_ec"`,
+    `rm -f ${keys}`,
+    'echo "$__sushi_ec" >&3',
+  ].join("\n");
+
+  return [
+    `__sushi_shell=${SHELL_PICK}`,
+    "exec 5<&0",
+    // `setsid` returns at once when it already leads a session, hence twice. An `&` would
+    // do that too, but a shell lets background commands ignore Ctrl+C for good.
+    //
+    // The pipe is held open by the run alone. It says when the command starts and with
+    // which exit code it ended, or just closes when the run is killed or cannot start.
+    `{ [ -p ${keys} ] && command -v script && command -v setsid && SHELL=$__sushi_shell setsid setsid "$__sushi_shell" -c ${shellQuote(worker)} sushi "$1"; } </dev/null 3>&1 >/dev/null 2>&1 5<&- | {`,
+    "exec 4<&0 <&5 5<&-",
+    "if read -r __sushi_started <&4; then",
+    '( read -r __sushi_ec <&4; exit "${__sushi_ec:-137}" ) &',
+    "__sushi_run=$!",
+    // From here on the terminal passes the bytes of the log through unchanged, so the
+    // reader knows how much of it has arrived and can carry on from there later.
+    "if ! [ -t 1 ] || stty -opost <&1 2>/dev/null; then printf '\\033]777;SUSHI_LOG\\007'; fi",
+    // GNU tail reacts at once and ends by itself. Others (BusyBox, uutils) lack `--pid`
+    // or are not known to flush before they end, so the log is read in small steps, which
+    // start short: most commands are over in an instant.
+    "case $(tail --version 2>/dev/null) in",
+    `*"GNU coreutils"*) tail -c +1 -s 0.02 --pid="$__sushi_run" -f ${log} 2>/dev/null ;;`,
+    "*)",
+    `exec 8<${log}; __sushi_nap=0.02`,
+    'while kill -0 "$__sushi_run" 2>/dev/null; do',
+    "cat <&8; sleep $__sushi_nap 2>/dev/null || sleep 1",
+    "case $__sushi_nap in 0.02) __sushi_nap=0.05 ;; 0.05) __sushi_nap=0.1 ;; *) __sushi_nap=0.2 ;; esac",
+    "done",
+    "cat <&8 ;;",
+    "esac",
+    'wait "$__sushi_run"',
+    "exit $?",
+    "fi",
+    // The command has not been started. Either the connection was lost before it could be:
+    // leave it at that, because nobody would know that it runs.
+    'kill -0 "$2" 2>/dev/null || exit 129',
+    // Or there is no script(1), no setsid or no FIFO: run it on the SSH terminal. Quoted,
+    // because the outer shell may be dash and would reject bashisms before anything runs.
+    "trap '' HUP",
+    '"$__sushi_shell" -c "$1"',
+    "}",
+  ].join("\n");
+}
+
+/**
+ * Whole script of a no-timeout run. `sudo` is the elevation prefix, or empty.
+ *
+ * sudo itself stays on the SSH terminal, because that is where the route answers its
+ * password prompt. Only what it starts is detached.
+ */
+function buildDetachedScript(options: {
+  body: string;
+  sudo: string;
+  keys: string;
+  log: string;
+  pipedInput?: string | null;
+}): string {
+  const { body, sudo, keys, log, pipedInput } = options;
+  // Holds the FIFO open, so reading keys never blocks and never reports EOF, until the
+  // run removes it. A run that never started (wrong sudo password, connection lost at the
+  // prompt) has no log and cannot do that; then it goes when the script that asked is gone.
+  const keeper = `while [ -p ${keys} ]; do [ -e ${log} ] || kill -0 "$1" 2>/dev/null || rm -f ${keys}; sleep 5; done 9<>${keys}`;
+  return [
+    `__sushi_shell=${SHELL_PICK}`,
+    // The helper below ends by itself within seconds; after a run that was not cut off
+    // there is no reason to leave it behind that long.
+    `trap '[ -e ${log} ] || rm -f ${keys}; [ -z "$__sushi_keeper" ] || [ -p ${keys} ] || kill -- "-$__sushi_keeper" 2>/dev/null' EXIT`,
+    // Only when all of them exist: a FIFO nobody reads would swallow key presses.
+    "if command -v mkfifo >/dev/null 2>&1 && command -v script >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then",
+    // Created by the login user *before* sudo runs, so the key-delivery exec can write to
+    // it without elevation while the elevated command can still read it as root.
+    `  (umask 077; mkfifo -m 600 ${keys}) 2>/dev/null`,
+    `  setsid "$__sushi_shell" -c ${shellQuote(keeper)} sushi "$$" </dev/null >/dev/null 2>&1 &`,
+    "  __sushi_keeper=$!",
+    ...(pipedInput
+      ? [
+          `  ( until [ -e ${log} ] || ! [ -p ${keys} ]; do sleep 0.2 2>/dev/null || sleep 1; done; sleep 1; [ -p ${keys} ] && printf %s ${shellQuote(pipedInput)} > ${keys} ) </dev/null >/dev/null 2>&1 &`,
+        ]
+      : []),
+    "fi",
+    `${sudo}"$__sushi_shell" -c ${shellQuote(buildDetachedRunner(keys, log))} sushi ${shellQuote(body)} "$$"`,
+  ].join("\n");
+}
+
 export function buildExecScript({
   command,
   cwd,
@@ -177,19 +296,20 @@ export function buildExecScript({
   // `-p ''`) so the password is only sent after sudo is actually waiting for it —
   // that also means NOPASSWD hosts never have their stdin polluted.
   const passwordFlag = password ? " -S" : " -n";
+  const sudo = `sudo${passwordFlag}${userFlag} -- `;
   // `"$__sushi_shell"` is expanded by the outer (login) shell into the bash path
   // picked at the top of the script — never hardcode /bin/sh here, it is dash on
   // Debian/Ubuntu and rejects bashisms like `bash <(curl …)` (see SHELL_PICK).
   const sudoRunner = (inner: string) =>
-    `sudo${passwordFlag}${userFlag} -- "$__sushi_shell" -c ${shellQuote(inner)}`;
+    `${sudo}"$__sushi_shell" -c ${shellQuote(inner)}`;
 
-  const channel = (keyChannel || "").trim();
+  // The FIFO belongs to the login user, and nobody else but root can read it: a command
+  // run as another user keeps the SSH terminal as its keyboard.
+  const channel = user === "root" ? (keyChannel || "").trim() : "";
   // Resolve the shell once; the wrappers re-exec into it so the command runs under
   // bash even when the SSH login shell (or /bin/sh) is plain dash.
   const shellHead = `__sushi_shell=${SHELL_PICK}`;
-  // A no-timeout run survives its own SSH channel closing (internet blip): SIGHUP
-  // is ignored, so the command keeps running on the host instead of dying with the
-  // request that started it.
+  // Without a key channel there is no log to follow, so SIGHUP is at least ignored.
   const hupTrap = noTimeout ? "trap '' HUP" : "";
   if (!channel) {
     if (!elevate) {
@@ -213,9 +333,23 @@ export function buildExecScript({
   }
 
   const quotedChannel = shellQuote(channel);
-  // No-timeout runs additionally write the whole session to a log file (kept after
-  // the command ends), so the output is still there when the starting request died.
-  const runLog = noTimeout ? (runLogPath ?? createRunLogPath()) : null;
+  if (noTimeout) {
+    const runLog = runLogPath ?? createRunLogPath();
+    return {
+      script: buildDetachedScript({
+        body,
+        sudo: elevate ? sudo : "",
+        keys: quotedChannel,
+        log: shellQuote(runLog),
+        pipedInput,
+      }),
+      feedPassword: password || null,
+      ptyModes: password ? { ECHO: 0 } : null,
+      keyChannel: channel,
+      runLog,
+    };
+  }
+
   // `script -q -c` gives the command a terminal of its own; its stdin is the FIFO,
   // so a key press written by another exec shows up as a keystroke. The FIFO is
   // opened read-only on purpose: opening it read-write would create it when it is
@@ -225,21 +359,13 @@ export function buildExecScript({
   // The SUSHI_META marker inside the body carries the real exit code to Sushi.
   // script(1) runs the body with $SHELL -c: pick bash inline (self-contained, this
   // runner may execute inside sudo's fresh shell) so bashisms keep working.
-  const scriptFile = runLog ?? "/dev/null";
   const fifoRunner = [
     `if [ -p ${quotedChannel} ] && command -v script >/dev/null 2>&1; then`,
     `exec 9<${quotedChannel}`,
     ...(pipedInput
       ? [`( sleep 1; printf %s ${shellQuote(pipedInput)} > ${quotedChannel} ) 2>/dev/null &`]
       : []),
-    // `-f` flushes the typescript on every write: without it the run log stays empty
-    // until a few KB pile up, so a resumed session never shows the question.
-    // script(1) streams the session live to stdout AND writes it to the typescript
-    // file (scriptFile = the run log for no-timeout runs, /dev/null otherwise). If the
-    // SSH channel drops, stdout writes fail but script(1) keeps running (verified:
-    // it survives write errors), so the command's terminal stays alive, the log keeps
-    // the full session, and keys still arrive through the FIFO.
-    `SHELL="${SHELL_PICK}" script -q -f -c ${shellQuote(body)} ${shellQuote(scriptFile)} <&9`,
+    `SHELL="${SHELL_PICK}" script -q -f -c ${shellQuote(body)} ${shellQuote("/dev/null")} <&9`,
     "__sushi_script_ec=$?",
     "exec 9<&-",
     "exit $__sushi_script_ec",
@@ -260,18 +386,13 @@ export function buildExecScript({
   // both and removes the FIFO however the command ends.
   const script = [
     shellHead,
-    // No-timeout runs ignore SIGHUP so they survive their own channel closing.
-    ...(noTimeout ? ["trap '' HUP"] : []),
-    `__sushi_log=${shellQuote(scriptFile)}`,
     `__sushi_keys=${quotedChannel}`,
     `rm -f "$__sushi_keys" 2>/dev/null`,
     `trap 'kill $__sushi_writer 2>/dev/null; rm -f "$__sushi_keys" 2>/dev/null' EXIT`,
     // Only when both halves exist: a FIFO nobody reads would swallow key presses.
     `if command -v mkfifo >/dev/null 2>&1 && command -v script >/dev/null 2>&1; then`,
     `  (umask 077; mkfifo -m 600 "$__sushi_keys") 2>/dev/null`,
-    // No-timeout keeps the FIFO open for a day, so a prompt can be answered long
-    // after the request that started the command is gone.
-    `  ( sleep ${noTimeout ? 86400 : 3900} > "$__sushi_keys" 2>/dev/null ) &`,
+    '  ( sleep 3900 > "$__sushi_keys" 2>/dev/null ) &',
     "  __sushi_writer=$!",
     // Keep the writer out of the job table: bash would otherwise print
     // `Terminated ( sleep 3900 > "$__sushi_keys" … )` into the terminal when the
@@ -286,12 +407,13 @@ export function buildExecScript({
     feedPassword: password || null,
     ptyModes: password ? { ECHO: 0 } : null,
     keyChannel: channel,
-    runLog,
+    runLog: null,
   };
 }
 
 /** Matches sudo's password prompt at the end of the buffered output. */
-export const SUDO_PROMPT_RE = /(?:\[sudo\]|password for)[^\r\n]{0,120}:\s*$/i;
+export const SUDO_PROMPT_RE =
+  /(?:\[sudo\]|\[sudo:[^\r\n]{0,80}\]|\bpassword\b)[^\r\n]{0,120}:\s*$/i;
 
 /**
  * Splits sudo's password prompt out of the stream so it can be answered and hidden
@@ -342,8 +464,10 @@ export function createSudoAnswerer() {
  *
  * A resumable run is identified by its keystroke FIFO (removed the moment the
  * command ends) and its output log (kept afterwards). One round trip answers both
- * questions: `SUSHI_RUN_ALIVE` / `SUSHI_RUN_DEAD`, plus the log tail so the browser
- * can redraw what it missed while the tab was gone.
+ * questions: `SUSHI_RUN_ALIVE` / `SUSHI_RUN_DEAD`, plus a part of the log: its tail, so
+ * the browser can redraw what it missed while the tab was gone, or whatever follows the
+ * byte it has already shown. The marker at the end of the log tells how the command
+ * ended; a run that was cut off left none.
  *
  * Read-only and cheap: `test -p` on the FIFO, `tail -c` on the log. Nothing is
  * written, no root, no extra packages.
@@ -353,27 +477,40 @@ export interface RunStatusScriptOptions {
   keyChannel?: string | null;
   /** Output log reported by the exec route (`/tmp/.sushi-run-….log`). */
   runLog?: string | null;
-  /** How many bytes of the log tail to include (default 48 KiB, max 256 KiB). */
+  /** How many bytes of the log to include (default 48 KiB, max 256 KiB). */
   tailBytes?: number;
+  /** Read on from this position instead of returning the tail (0 = start of the log). */
+  fromByte?: number;
 }
 
 /** Output of `buildRunStatusScript`, parsed by `parseRunStatusOutput`. */
 export interface RunStatus {
   alive: boolean;
   exists: boolean;
-  /** Tail of the run log (empty when there is none). */
+  /** The requested part of the run log (empty when there is none). */
   output: string;
   /** `wc -c` size of the log, or -1 when it is gone. */
   logBytes: number;
+  /** Position of `output` in the log, and the position to read on from. */
+  fromByte: number;
+  nextByte: number;
+  /** How the command ended, or null when the log has no marker for it. */
+  exitCode: number | null;
+  /** Working directory the command ended in (empty when unknown). */
+  cwd: string;
 }
 
 export const RUN_ALIVE_MARKER = "SUSHI_RUN_ALIVE";
 export const RUN_DEAD_MARKER = "SUSHI_RUN_DEAD";
 
+/** A reader that is further behind than this gets the tail instead of all it missed. */
+const MAX_LOG_CATCH_UP_BYTES = 1024 * 1024;
+
 export function buildRunStatusScript({
   keyChannel,
   runLog,
   tailBytes = 48 * 1024,
+  fromByte,
 }: RunStatusScriptOptions): string {
   const channel = (keyChannel || "").trim();
   const log = (runLog || "").trim();
@@ -391,8 +528,24 @@ export function buildRunStatusScript({
 
   if (log && isRunLogPath(log)) {
     const quoted = shellQuote(log);
+    const from = Number.isFinite(fromByte) ? Math.max(0, Math.floor(fromByte!)) : -1;
     lines.push(
-      `if [ -f ${quoted} ]; then __sushi_log_bytes=$(wc -c < ${quoted} 2>/dev/null | tr -d ' '); echo "SUSHI_LOG_BYTES=$__sushi_log_bytes"; echo SUSHI_LOG_START; head -c "$__sushi_log_bytes" ${quoted} 2>/dev/null | tail -c ${bytes}; echo; echo SUSHI_LOG_END; else echo "SUSHI_LOG_BYTES=-1"; fi`
+      `if [ -f ${quoted} ]; then`,
+      `__sushi_log_bytes=$(wc -c < ${quoted} 2>/dev/null | tr -d ' ')`,
+      'echo "SUSHI_LOG_BYTES=$__sushi_log_bytes"',
+      // The real escape character, so that a command line shown in the log cannot match.
+      `printf 'SUSHI_LOG_EXIT=%s\\n' "$(tail -c 4096 ${quoted} 2>/dev/null | LC_ALL=C sed -n "s/.*$(printf '\\033')]777;SUSHI_META;\\([0-9][0-9]*;[^$(printf '\\007')]*\\).*/\\1/p" | tail -n 1)"`,
+      `__sushi_behind=$((__sushi_log_bytes - ${from}))`,
+      `if [ ${from} -ge 0 ] && [ "$__sushi_behind" -ge 0 ] && [ "$__sushi_behind" -le ${MAX_LOG_CATCH_UP_BYTES} ]; then`,
+      `echo "SUSHI_LOG_FROM=${from}"`,
+      "echo SUSHI_LOG_START",
+      `tail -c +${from + 1} ${quoted} 2>/dev/null | head -c "$((__sushi_behind < ${bytes} ? __sushi_behind : ${bytes}))"`,
+      "else",
+      "echo SUSHI_LOG_START",
+      `head -c "$__sushi_log_bytes" ${quoted} 2>/dev/null | tail -c ${bytes}`,
+      "fi",
+      "echo; echo SUSHI_LOG_END",
+      'else echo "SUSHI_LOG_BYTES=-1"; fi'
     );
   } else {
     lines.push(`echo "SUSHI_LOG_BYTES=-1"`);
@@ -407,30 +560,48 @@ export function buildRunStatusScript({
  * The state marker is always the script's first line, so a log that happens to
  * contain the word "SUSHI_RUN_ALIVE" cannot confuse the answer: only that first line
  * is read for the state, and the log sits between the LOG_START / LOG_END sentinels.
+ *
+ * Takes the raw bytes, because positions in the log are counted in bytes and the log can
+ * be cut in the middle of a character.
  */
-export function parseRunStatusOutput(output: string): RunStatus {
+export function parseRunStatusOutput(output: string | Buffer): RunStatus {
+  const raw = Buffer.from(output as string).toString("latin1");
+  const start = raw.indexOf("SUSHI_LOG_START\n");
+  const end = raw.lastIndexOf("\nSUSHI_LOG_END");
+  const header = start === -1 ? raw : raw.slice(0, start);
   // The state is the script's very first line (see buildRunStatusScript), so a log
   // that happens to contain the marker word cannot change the answer.
   const firstLine =
-    output
+    header
       .split(/\r?\n/)
       .map((line) => line.trim())
       .find(Boolean) || "";
-  const alive = firstLine === RUN_ALIVE_MARKER;
-  const logBytesLine = output.match(/SUSHI_LOG_BYTES=(-?\d+)/);
-  const logBytes = logBytesLine ? Number(logBytesLine[1]) : -1;
+  const logBytes = Number(/^SUSHI_LOG_BYTES=(-?\d+)/m.exec(header)?.[1] ?? -1);
+  const ending = /^SUSHI_LOG_EXIT=(\d+);(.*)$/m.exec(header);
 
-  const start = output.indexOf("SUSHI_LOG_START");
-  const end = output.lastIndexOf("SUSHI_LOG_END");
-  let text = "";
-  if (start !== -1 && end > start) {
-    text = output
-      .slice(start + "SUSHI_LOG_START".length, end)
-      .replace(/^\r?\n/, "")
-      .replace(/\r?\n$/, "");
-  }
+  const contentStart = start + "SUSHI_LOG_START\n".length;
+  const window = Buffer.from(
+    start !== -1 && end >= contentStart ? raw.slice(contentStart, end) : "",
+    "latin1"
+  );
+  const windowStart = Number(
+    /^SUSHI_LOG_FROM=(\d+)/m.exec(header)?.[1] ?? Math.max(0, logBytes - window.length)
+  );
+  // Leave a character that is cut in half to the next reader.
+  let skip = 0;
+  while (windowStart > 0 && skip < 3 && (window[skip] & 0xc0) === 0x80) skip += 1;
+  const content = window.subarray(skip, Math.max(skip, completeUtf8Length(window)));
 
-  return { alive, exists: logBytes >= 0, output: text, logBytes };
+  return {
+    alive: firstLine === RUN_ALIVE_MARKER,
+    exists: logBytes >= 0,
+    output: content.toString("utf8"),
+    logBytes,
+    fromByte: windowStart + skip,
+    nextByte: windowStart + skip + content.length,
+    exitCode: ending ? Number(ending[1]) : null,
+    cwd: ending ? Buffer.from(ending[2], "latin1").toString("utf8") : "",
+  };
 }
 
 /**

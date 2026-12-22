@@ -21,8 +21,9 @@ export const maxDuration = 30;
  * A long command in the serverless shell keeps running on the host (No timeout), and
  * its keystroke FIFO plus `/tmp/.sushi-run-*.log` survive the tab that started it.
  * This route answers, in one round trip, whether the FIFO still exists (so the
- * command is alive) and returns the tail of the log so the browser can redraw what it
- * missed. Read-only: no command is started or stopped here.
+ * command is alive), how the command ended if it does not, and returns a part of the log:
+ * its tail, so the browser can redraw what it missed, or what follows `fromByte`, so it
+ * can carry on where it stopped. Read-only: no command is started or stopped here.
  */
 export async function OPTIONS(req: NextRequest) {
   return new NextResponse(null, {
@@ -44,8 +45,10 @@ export async function POST(req: NextRequest) {
     keyChannel?: string;
     /** Output log of the run (`/tmp/.sushi-run-….log`). */
     runLog?: string;
-    /** Bytes of log tail to return (default 48 KiB, max 256 KiB). */
+    /** Bytes of the log to return at most (default 48 KiB, max 256 KiB). */
     tailBytes?: number;
+    /** Read on from this position in the log instead of returning its tail. */
+    fromByte?: number;
   };
   try {
     body = await req.json();
@@ -88,18 +91,20 @@ export async function POST(req: NextRequest) {
   }
 
   const tailBytes = Number(body.tailBytes);
+  const fromByte = typeof body.fromByte === "number" ? body.fromByte : undefined;
   try {
-    const { output } = await runSshCommand(creds, {
+    const { bytes } = await runSshCommand(creds, {
       script: buildRunStatusScript({
         keyChannel,
         runLog,
         tailBytes: Number.isFinite(tailBytes) && tailBytes > 0 ? tailBytes : undefined,
+        fromByte,
       }),
       timeoutMs: 12000,
       maxWaitMs: 10000,
     });
 
-    const status = parseRunStatusOutput(output);
+    const status = parseRunStatusOutput(bytes);
     return NextResponse.json(
       {
         ok: true,
@@ -108,8 +113,14 @@ export async function POST(req: NextRequest) {
         running: status.alive,
         logExists: status.exists,
         logBytes: status.logBytes,
-        /** Plain-text tail of the log (control sequences stripped). */
+        /** Part of the log as the host wrote it, and where it sits in the log. */
         output: status.output,
+        fromByte: status.fromByte,
+        nextByte: status.nextByte,
+        // Only a run that is over has ended somehow; without a marker it was cut off.
+        ...(status.alive || status.exitCode === null
+          ? {}
+          : { exitCode: status.exitCode, cwd: status.cwd }),
         preview: tailPreview(status.output),
         keyChannel: keyChannel || undefined,
         runLog: runLog || undefined,

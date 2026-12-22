@@ -1,17 +1,19 @@
-import { StringDecoder } from "node:string_decoder";
 import type { ClientChannel } from "ssh2";
 import { NextRequest, NextResponse } from "next/server";
 import type { ConnectionCredentials } from "@/types/connection";
 import { shellQuote } from "@/lib/server/ssh-client";
 import { acquireSsh, openExecChannel, runSshCommand, type SshLease } from "@/lib/server/ssh-pool";
 import { getCorsHeaders, verifyRequestAccess } from "@/lib/server/security";
-import { META_REGEX, PROMPT_HINT_RE, splitEmittable } from "@/lib/server/exec-stream";
+import {
+  createExecOutputReader,
+  PROMPT_HINT_RE,
+  type ExecOutputPart,
+} from "@/lib/server/exec-stream";
 import { pumpExecInput, readExecStart } from "@/lib/server/exec-input";
 import {
   buildExecScript,
   buildKeyDeliveryScript,
   createKeyChannelPath,
-  createRunLogPath,
   createSudoAnswerer,
   parseKeyDeliveryResult,
   type ExecElevation,
@@ -21,6 +23,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 // Long installs (`apt install docker`, `npm ci`, builds) are common in a terminal,
 // so give the exec the full window the platform allows instead of cutting it at 60 s.
+// What takes longer goes on without this request: see `buildDetachedRunner`.
 export const maxDuration = 300;
 
 
@@ -60,11 +63,11 @@ export async function POST(req: NextRequest) {
      */
     keyChannel?: boolean;
     /**
-     * No-timeout run (needs a key channel): the command ignores SIGHUP, so an
-     * internet blip that closes this request does not kill it on the host; the
-     * session is also logged to a file and the FIFO stays open for a day, so a
-     * prompt like `Confirm to continue? [y/n]` can still be answered afterwards
-     * via `/api/ssh/exec/keys`. The log path is returned in the `ready` event.
+     * No-timeout run (needs a key channel): the command runs detached from this
+     * request, so neither an internet blip nor `maxDuration` ends it. Its output goes
+     * to a log file that this request follows, and a prompt like `Confirm to
+     * continue? [y/n]` can still be answered afterwards via `/api/ssh/exec/keys`.
+     * The log path is returned in the `ready` event.
      */
     noTimeout?: boolean;
   };
@@ -168,9 +171,9 @@ export async function POST(req: NextRequest) {
        */
       const onAbort = () => {
         closed = true;
-        // A no-timeout run ignores SIGHUP on the host (the wrapper traps it), so we
-        // only close the channel here — no Ctrl+C — and the command keeps running
-        // there, still answerable through its keystroke FIFO after the reconnect.
+        // A no-timeout run does not depend on this channel, so we only close it here
+        // — no Ctrl+C — and the command keeps running on the host, still answerable
+        // through its keystroke FIFO after the reconnect.
         if (!noTimeout) {
           try {
             activeChannel?.write("\x03");
@@ -203,11 +206,18 @@ export async function POST(req: NextRequest) {
         // session opens one, every command after it reuses it.
         lease = await acquireSsh(creds, { timeoutMs: 14000, exclusive: true });
 
-        const keyChannel = body.keyChannel ? createKeyChannelPath() : null;
+        const { script, feedPassword, ptyModes, keyChannel, runLog } = buildExecScript({
+          command,
+          cwd,
+          elevate: body.elevate,
+          keyChannel: body.keyChannel ? createKeyChannelPath() : null,
+          // With a key channel the piped answer travels through the FIFO instead of
+          // the SSH channel's stdin (that stdin belongs to `script(1)`, not the
+          // command), so it must be part of the remote script.
+          pipedInput: body.stdin ?? null,
+          noTimeout: body.keyChannel ? noTimeout : false,
+        });
         keyChannelPath = keyChannel;
-        // Created here (before the ready event) so the client learns the log path up
-        // front; passed into buildExecScript so both use the same path.
-        const runLog = noTimeout && keyChannel ? createRunLogPath() : null;
         sendEvent({
           type: "ready",
           fingerprint: lease.session.fingerprint,
@@ -219,19 +229,6 @@ export async function POST(req: NextRequest) {
           // No-timeout runs tell the client where the session log lives, so the
           // output can still be read after the starting request died.
           ...(runLog ? { runLog } : {}),
-        });
-
-        const { script, feedPassword, ptyModes } = buildExecScript({
-          command,
-          cwd,
-          elevate: body.elevate,
-          keyChannel,
-          // With a key channel the piped answer travels through the FIFO instead of
-          // the SSH channel's stdin (that stdin belongs to `script(1)`, not the
-          // command), so it must be part of the remote script.
-          pipedInput: keyChannel ? body.stdin ?? null : null,
-          noTimeout: keyChannel ? noTimeout : false,
-          runLogPath: runLog,
         });
 
         const ptyOptions = {
@@ -251,10 +248,8 @@ export async function POST(req: NextRequest) {
               lease = activeLease;
               activeChannel = ch;
 
-              let carry = "";
+              const reader = createExecOutputReader();
               let parsedMeta = false;
-              // Keeps multi-byte UTF-8 characters intact across SSH packets
-              const utf8 = new StringDecoder("utf8");
 
               const sudoAnswerer = createSudoAnswerer();
               let finished = false;
@@ -332,7 +327,8 @@ export async function POST(req: NextRequest) {
 
               let passwordWritten = false;
               const sendPassword = () => {
-                if (!feedPassword || passwordWritten || finished) return;
+                // Once the run log is being shown, sudo has let the command start.
+                if (!feedPassword || passwordWritten || finished || reader.followsLog) return;
                 passwordWritten = true;
                 try {
                   ch.write(`${feedPassword}\n`);
@@ -421,35 +417,32 @@ export async function POST(req: NextRequest) {
                       }
                     }, pipedInput ? 2500 : 20000);
 
-              const flushText = (text: string) => {
-                if (!text) return;
-                sendEvent({
-                  type: "data",
-                  data: Buffer.from(text, "utf8").toString("base64"),
-                });
+              const handleOutput = (parts: ExecOutputPart[]) => {
+                for (const part of parts) {
+                  if (part.type === "meta") {
+                    parsedMeta = true;
+                    sendEvent({
+                      type: "meta",
+                      exitCode: part.exitCode,
+                      cwd: part.cwd || cwd || "~",
+                    });
+                    continue;
+                  }
+                  const inLog = part.logBytes >= 0;
+                  const bytes = inLog ? part.bytes : answerSudo(part.bytes);
+                  if (!bytes) continue;
+                  sendEvent({
+                    type: "data",
+                    data: Buffer.from(bytes, "latin1").toString("base64"),
+                    // Where to read on in the run log if this is the last event to arrive.
+                    ...(inLog ? { logBytes: part.logBytes } : {}),
+                  });
+                }
               };
 
               ch.on("data", (chunk: Buffer) => {
                 maybeAnswerPrompt(chunk.toString("utf8"));
-                carry += utf8.write(chunk);
-                const match = META_REGEX.exec(carry);
-                if (match) {
-                  const before = carry.slice(0, match.index);
-                  const after = carry.slice(match.index + match[0].length);
-                  flushText(answerSudo(before));
-                  parsedMeta = true;
-                  sendEvent({
-                    type: "meta",
-                    exitCode: Number(match[1] || 0),
-                    cwd: match[2] || cwd || "~",
-                  });
-                  carry = after;
-                } else {
-                  // Emit everything except a tail that may be a split META marker
-                  const [emitPart, held] = splitEmittable(carry);
-                  carry = held;
-                  flushText(answerSudo(emitPart));
-                }
+                handleOutput(reader.push(chunk));
               });
 
               ch.stderr.on("data", (chunk: Buffer) => {
@@ -466,23 +459,11 @@ export async function POST(req: NextRequest) {
                 if (passwordFallback) clearTimeout(passwordFallback);
                 if (pipedFallback) clearTimeout(pipedFallback);
                 if (stdinCloseTimer) clearTimeout(stdinCloseTimer);
-                carry += utf8.end();
-                if (carry) {
-                  const match = META_REGEX.exec(carry);
-                  if (match) {
-                    flushText(answerSudo(carry.slice(0, match.index)));
-                    parsedMeta = true;
-                    sendEvent({
-                      type: "meta",
-                      exitCode: Number(match[1] ?? code ?? 0),
-                      cwd: match[2] || cwd || "~",
-                    });
-                  } else {
-                    flushText(carry);
-                  }
-                  carry = "";
-                }
-                if (!parsedMeta) {
+                handleOutput(reader.end());
+                // No exit code means that the connection broke. A detached run goes on
+                // then, so nothing is reported as finished and the client reads its log.
+                const connectionLost = typeof code !== "number" && reader.followsLog;
+                if (!parsedMeta && !connectionLost) {
                   sendEvent({
                     type: "meta",
                     exitCode: code ?? 0,

@@ -41,13 +41,20 @@ async function main() {
   pasteBatcher.flushNow();
   assert.deepEqual(pasted.map((part) => part.length), [512, 512, 176]);
 
-  // The run log is flushed live, so a resumed session shows the question and echo.
+  // A no-timeout run is detached from the request's terminal and writes its own log:
+  // it must not hand on a hangup, and it must not park a writer for a day.
   const run = buildExecScript({
     command: "./install.sh",
     keyChannel: "/tmp/.sushi-keys-0123456789abcdef01",
     noTimeout: true,
   });
-  assert.match(run.script, /script -q -f -c /);
+  assert.equal(run.keyChannel, "/tmp/.sushi-keys-0123456789abcdef01");
+  assert.match(run.runLog || "", /^\/tmp\/\.sushi-run-[0-9a-f]+\.log$/);
+  assert.match(run.script, /setsid setsid/);
+  assert.match(run.script, /SUSHI_LOG/);
+  assert.match(run.script, /tail -c \+1/);
+  assert.ok(!/sleep 86400/.test(run.script), "no day-long FIFO writer");
+  assert.ok(!/tail -n \+1 -F/.test(run.script), "no tail variant that can drop the end of the log");
 
   // A followed run receives the keyboard; vercel.json must not cap the exec route.
   const session = readFileSync("src/components/SshTerminalSession.tsx", "utf8");

@@ -323,17 +323,22 @@ console.log("Resumable run + recent host tests passed.");
     resume.describeRunState({ ...reloaded[0], running: false, exitCode: 0 }, now),
     "finished · exit 0"
   );
+  // A run that was stopped on the host has no exit code, and must not read back as 0.
+  assert.equal(
+    resume.describeRunState({ ...reloaded[0], running: false }, now),
+    "ended · exit code unknown"
+  );
 
   console.log("Resumable run history (localStorage) tests passed.");
 }
 
-// Sliding tails must follow byte counts, not string lengths (including UTF-8).
+// How a followed run ended: finished with its real code, or stopped before finishing.
 {
-  const { newRunLogOutput } = require("../src/lib/client/run-status") as typeof import("../src/lib/client/run-status");
-  assert.deepEqual(newRunLogOutput("oldénew", 8, 5), { text: "new", missed: false });
-  assert.deepEqual(newRunLogOutput("cdef", 6, 4), { text: "ef", missed: false });
-  assert.deepEqual(newRunLogOutput("tail", 100, 2), { text: "tail", missed: true });
-  assert.deepEqual(newRunLogOutput("new", 3, 100), { text: "new", missed: false });
+  const { describeRunEnd } = require("../src/lib/client/run-status") as typeof import("../src/lib/client/run-status");
+  assert.match(describeRunEnd({ logExists: true, exitCode: 0 }, "/tmp/.sushi-run-x.log"), /Finished on the host\./);
+  assert.match(describeRunEnd({ logExists: true, exitCode: 2 }), /exit code 2/);
+  assert.match(describeRunEnd({ logExists: true }), /stopped before it finished/);
+  assert.match(describeRunEnd({ logExists: false, exitCode: 0 }), /log is gone/);
 }
 
 // The status probe uses the same origin as the original serverless exec, even when
@@ -342,17 +347,22 @@ void (async () => {
   const { fetchRunStatus } = await import("../src/lib/client/run-status");
   const originalFetch = globalThis.fetch;
   let requested = "";
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  let sentBody: Record<string, unknown> = {};
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     requested = String(input);
-    return new Response(JSON.stringify({ ok: true, running: true, logExists: true, logBytes: 3, output: "abc" }));
+    sentBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    return new Response(JSON.stringify({ ok: true, running: true, logExists: true, logBytes: 10, output: "abc", fromByte: 7, nextByte: 10 }));
   }) as typeof fetch;
   try {
     const status = await fetchRunStatus(
-      { credentials: { host: "example.com", port: 22, username: "user", authMethod: "password" }, runLog: "/tmp/.sushi-run-0123456789abcdef.log" },
+      { credentials: { host: "example.com", port: 22, username: "user", authMethod: "password" }, runLog: "/tmp/.sushi-run-0123456789abcdef.log", fromByte: 7 },
       { gatewayUrl: "https://gateway.example", gatewayToken: "test" }
     );
     assert.equal(requested, "/api/ssh/exec/run");
+    assert.equal(sentBody.fromByte, 7, "carrying on in the log asks for a byte position");
     assert.equal(status.output, "abc");
+    assert.equal(status.fromByte, 7);
+    assert.equal(status.nextByte, 10);
   } finally {
     globalThis.fetch = originalFetch;
   }

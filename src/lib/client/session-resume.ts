@@ -4,7 +4,7 @@ import type { ConnectionCredentials, HostProfile } from "@/types/connection";
  * "Your command is still running — want to go back?"
  *
  * Sushi's serverless shell already keeps a long command alive on the host: with the
- * **No timeout** toggle a command ignores SIGHUP, writes its session to
+ * **No timeout** toggle a command runs detached from the request, writes its session to
  * `/tmp/.sushi-run-*.log` and answers keys through a keystroke FIFO
  * (`/api/ssh/exec/keys`). What was missing was memory: closing or reloading the tab
  * threw away the tab, the command line and the paths, so the running job became
@@ -49,11 +49,11 @@ export interface ResumableRun {
   runLog?: string;
   /** Keystroke FIFO of the running command, for `/api/ssh/exec/keys`. */
   keyChannel?: string;
-  /** `true` when the wrapper ignores SIGHUP, i.e. the run survives the tab closing. */
+  /** `true` for a no-timeout run, i.e. it survives the tab closing. */
   detached: boolean;
   /** `false` until the remote META marker arrived (the command ended on the host). */
   running: boolean;
-  /** Exit code once known. */
+  /** Exit code once known. Stays unset for a run that was stopped before it finished. */
   exitCode?: number;
   /** Epoch ms when the command was started. */
   startedAt: number;
@@ -234,10 +234,9 @@ export function resumableRunCandidates(
 /** One-line state for the UI: `running · 4m 12s` or `finished · exit 0`. */
 export function describeRunState(run: ResumableRun, now = Date.now()): string {
   if (run.running) return `running · ${formatRunDuration(now - run.startedAt)}`;
-  if (typeof run.exitCode === "number" && run.exitCode !== 0) {
-    return `finished · exit ${run.exitCode}`;
-  }
-  return "finished · exit 0";
+  return typeof run.exitCode === "number"
+    ? `finished · exit ${run.exitCode}`
+    : "ended · exit code unknown";
 }
 
 /** `0s`, `42s`, `4m 12s`, `2h 05m`, `3d 4h`. */

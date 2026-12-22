@@ -927,6 +927,23 @@ async function runTests() {
     assert.equal(retry.sendPassword, false);
     assert.equal(retry.gaveUp, true);
     assert.equal(retry.text, "Sorry, try again.\r\n");
+    // sudo-rs asks as `[sudo: authenticate] Password:`, and a sudo built without PAM
+    // as a bare `Password:`; a retry after a wrong password must be noticed there too,
+    // not only answered by the route's delayed fallback.
+    const rsAnswerer = createSudoAnswerer();
+    assert.deepEqual(rsAnswerer.answer("[sudo: authenticate] Password: "), {
+      text: "",
+      sendPassword: true,
+      gaveUp: false,
+    });
+    assert.equal(rsAnswerer.answer("sudo: Authentication failed, try again.\r\n[sudo: authenticate] Password: ").gaveUp, true);
+    const bareAnswerer = createSudoAnswerer();
+    assert.deepEqual(bareAnswerer.answer("Password: "), {
+      text: "",
+      sendPassword: true,
+      gaveUp: false,
+    });
+    assert.equal(bareAnswerer.answer("Sorry, try again.\r\nPassword: ").gaveUp, true);
   }
 
   // Serverless exec stream: prompts are emitted immediately (not held in a buffer),
@@ -2534,20 +2551,20 @@ async function runTests() {
     assert.equal(fs.existsSync(fifo), false, "FIFO is removed when the command ends");
   }
 
-  // No-timeout runs: SIGHUP is ignored, the session is logged to a /tmp file, the
-  // FIFO writer lives for a day, and script(1) output is streamed from that log via
-  // `tail -F` — so the command survives its own SSH channel closing (internet blip).
+  // No-timeout runs: the command starts in a session of its own and writes to a /tmp
+  // log, which the request merely follows — so neither a closed SSH channel nor sudo /
+  // script(1) acting on the lost terminal can end it, and a finished run leaves its
+  // exit code in the log.
   {
     const keyPath2 = createKeyChannelPath();
     const nt = buildExecScript({ command: "echo hi", keyChannel: keyPath2, noTimeout: true });
-    assert.match(nt.script, /trap '' HUP/);
     assert.ok(nt.runLog && isRunLogPath(nt.runLog), `run log path returned: ${String(nt.runLog)}`);
-    assert.match(nt.script, /sleep 86400/);
-    assert.ok(
-      nt.script.includes(`script -q -f -c `) && nt.script.includes(`'${nt.runLog}' <&9`),
-      "no-timeout runs log the session to the run log via script(1)'s typescript file"
-    );
-    assert.ok(!nt.script.includes("tail -n +1 -F"), "no tail helper needed");
+    assert.match(nt.script, /setsid setsid/, "the run gets a session of its own");
+    assert.ok(nt.script.includes(nt.runLog), "the run writes to its log");
+    assert.ok(nt.script.includes("SUSHI_LOG"), "the follower announces that the log follows");
+    assert.ok(nt.script.includes("tail -c +1"), "the request follows the log from its first byte");
+    assert.ok(!nt.script.includes("sleep 86400"), "no FIFO writer is parked for a day");
+    assert.ok(!nt.script.includes("tail -n +1 -F"), "no tail variant that can drop the end of the log");
 
     // default (with-timeout) behaviour is unchanged
     const normal = buildExecScript({ command: "echo hi", keyChannel: keyPath2 });
@@ -2567,8 +2584,8 @@ async function runTests() {
     assert.equal(isRunLogPath("/tmp/.sushi-run-$(rm -rf /).log"), false);
     assert.equal(isRunLogPath("/tmp/.sushi-keys-0123456789abcdef"), false);
 
-    // Execute a real no-timeout key-channel script locally: output must arrive (via
-    // tail -F of the log), the META marker must be there, and the log must be kept.
+    // Execute a real no-timeout key-channel script locally: output must arrive from
+    // the followed log, the META marker must be there, and the log must be kept.
     const fifo = createKeyChannelPath();
     const ntScript = buildExecScript({
       command: "echo sushi-notimeout-ok",

@@ -523,6 +523,15 @@ change the port, update your firewall and any existing reverse proxy. For an
 unattended reinstall, use `--reinstall --yes` with `--dir`, the original method
 and optionally `--port`; `--yes` alone does not select reinstall.
 
+**Only Docker Compose v1?** The prebuilt image needs Compose v2. When that is the
+selected or detected method, the installer asks whether to uninstall Sushi and
+reinstall it with another one: source build (Compose 1.27 or newer), Node.js or
+Rust. Your account, saved hosts and `.env` are kept, including when the data has to
+move out of (or into) the `sushi-data` volume. Node.js and Rust installs do not
+start on boot and need a separate `guacd` for live RDP. Answer **N** to change
+nothing, then install Compose v2 and rerun. With no terminal, nothing is asked: it
+builds from source, or stops if Compose is older than 1.27.
+
 ### Uninstall methods and precautions
 
 Run the appropriate command from an independent SSH session on the VPS. Replace
@@ -574,7 +583,7 @@ On a VPS, open **Launchpad → Upgrade Sushi on VPS** (also in Settings) for the
 curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh | bash -s -- --upgrade --dir ~/sushi
 ```
 
-It detects your existing install method (Docker prebuilt, source build, Node.js or the Rust installer), pulls the latest image or source, restarts Sushi, and keeps your port, `.env`, vault and data — no prompts. The modal also lists the per-method commands (`docker compose pull && up -d`, `git pull && docker compose up -d --build`, `git pull && npm ci && npm run build`) for manual upgrades. Run from an independent SSH session; back up first, and expect active Sushi terminals and shared sessions to disconnect.
+It detects your existing install method (Docker prebuilt, source build, Node.js or the Rust installer; recorded in `.sushi/install-method`), pulls the latest image or source, restarts Sushi, and keeps your port, `.env`, vault and data — no prompts. The modal also lists the per-method commands (`docker compose pull && up -d`, `git pull && docker compose up -d --build`, `git pull && npm ci && npm run build`) for manual upgrades. Run from an independent SSH session; back up first, and expect active Sushi terminals and shared sessions to disconnect.
 
 Docker is the primary setup; the other deployment methods remain available:
 

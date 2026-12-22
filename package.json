@@ -47,7 +47,7 @@
     "test:reboot-reconnect": "tsx tests/reboot-reconnect.test.ts",
     "test:broadcast": "tsx tests/broadcast-command.test.tsx",
     "test:exec-keys": "tsx tests/exec-keys.test.ts",
-    "test:host-tasks": "tsx tests/host-tasks.test.ts"
+    "test:host-tasks": "tsx tests/host-tasks.test.ts && tsx tests/running-tasks.test.tsx"
   },
   "dependencies": {
     "@google-cloud/firestore": "^9.4.0",

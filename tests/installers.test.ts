@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { resolve, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
 console.log("==> Testing the one-click installers (Docker image, Python, shell)...");
@@ -44,6 +45,13 @@ assert.match(py, /isatty/, "detects when stdin is a terminal");
 assert.match(py, /No interactive terminal/, "prints a note and uses the default when no terminal exists");
 assert.match(py, /--prebuilt/, "supports the prebuilt image path");
 assert.match(py, /--node/, "forces the Node.js install");
+assert.match(py, /--rust/, "forces the Rust installer (option 4)");
+assert.match(py, /"4": "rust"/, "numbers the Rust installer as method 4");
+assert.match(py, /"rust": \(768, 5, 1\)/, "tables the Rust installer's minimum specs");
+assert.match(py, /def install_with_rust/, "install.py implements the Rust path");
+assert.match(py, /def ensure_rustc/, "install.py can provision rustc when it is missing");
+assert.match(py, /sh\.rustup\.rs/, "installs Rust through rustup");
+assert.match(py, /install\.rs/, "compiles the standalone Rust installer");
 assert.match(py, /detect_public_ip/, "detects the server's public IPv4 for the summary link");
 assert.match(py, /SUSHI_PUBLIC_IP/, "lets SUSHI_PUBLIC_IP override the detected address");
 assert.match(py, /Local:/, "shows localhost as the local check beside the public link");
@@ -68,6 +76,7 @@ for (const flag of ["--dir", "--port", "--host", "--branch", "--docker", "--fore
 assert.ok(help.includes("prompted interactively"), "--help explains the interactive port prompt");
 assert.ok(help.includes("--prebuilt"), "--help documents --prebuilt");
 assert.ok(help.includes("--node"), "--help documents --node");
+assert.ok(help.includes("--rust"), "--help documents --rust");
 assert.equal(run("python3", ["install.py", "--version"]).trim(), "Sushi installer 1.0.0");
 
 // ---- shell installer ------------------------------------------------------------
@@ -84,7 +93,11 @@ assert.match(sh, /reverse_proxy 127\.0\.0\.1/, "can put Caddy HTTPS in front");
 assert.match(sh, /api\/system\/capabilities/, "health-checks after starting");
 assert.match(sh, /if \[ ! -f \.env \]/, "never deletes an existing .env");
 assert.match(sh, /apt-get|dnf|apk/, "handles multiple distros");
-assert.match(sh, /--port|--https|--prebuilt|--node/, "documents its flags");
+assert.match(sh, /--port|--https|--prebuilt|--node|--rust/, "documents its flags");
+assert.match(sh, /4\) Rust installer/, "numbers the Rust installer as option 4");
+assert.match(sh, /ensure_rustc/, "install-vps.sh can provision rustc when it is missing");
+assert.match(sh, /install\.rs/, "compiles and runs the standalone Rust installer");
+assert.match(sh, /\.sushi\/install-method/, "detects a Rust installation on upgrade");
 assert.match(sh, /--build/, "supports the build-from-source path");
 assert.match(sh, /Install method/, "prompts for the install method");
 assert.match(sh, /prebuilt/, "recommends the prebuilt image when Docker works");
@@ -102,7 +115,38 @@ const shHelp = run("bash", ["scripts/install-vps.sh", "--help"]);
 assert.ok(shHelp.includes("--prebuilt") && shHelp.includes("--https"), "--help shows real options");
 assert.ok(shHelp.includes("--domain") && shHelp.includes("--no-domain"), "shell --help documents the domain options");
 assert.ok(shHelp.includes("--build") && shHelp.includes("--node"), "shell --help documents the methods");
+assert.ok(shHelp.includes("--rust"), "shell --help documents --rust");
 assert.ok(!/set -euo pipefail/.test(shHelp), "--help does not leak the script body");
+
+// ---- Rust installer (install.rs, option 4) ---------------------------------------
+assert.ok(existsSync("install.rs"), "install.rs exists at the repo root");
+const rs = read("install.rs");
+assert.match(rs, /^\/\/ Sushi — one-click installer written in Rust/m, "install.rs introduces itself as the Rust installer");
+assert.match(rs, /^use std::/m, "install.rs uses only the Rust standard library");
+assert.ok(!/extern crate|reqwest|tokio|serde/.test(rs), "install.rs has no third-party crates");
+assert.match(rs, /MIN_NODE_MAJOR: u32 = 22/, "the Rust installer also refuses Node older than 22");
+assert.match(rs, /HEALTH_PATH[^\n]*\/api\/system\/capabilities/, "the Rust installer health-checks the real endpoint");
+assert.match(rs, /"ci", "--no-audit", "--no-fund"/, "the Rust installer runs npm ci");
+assert.match(rs, /"run", "build"/, "the Rust installer builds before starting");
+assert.match(rs, /"--foreground"/, "the Rust installer can run in the foreground");
+assert.match(rs, /"--no-start"/, "the Rust installer can install+build without starting");
+assert.match(rs, /"--upgrade"/, "the Rust installer can upgrade in place");
+assert.match(rs, /SUSHI_AUTH_SECRET=/, "the Rust installer generates the auth secret in .env");
+assert.match(rs, /install-method/, "the Rust installer records its install method for upgrades");
+assert.match(rs, /Web UI port/, "the Rust installer prompts for the web UI port when omitted");
+// When a Rust compiler is available, prove the single file really compiles and
+// runs; environments without rustc still get the source assertions above.
+if (spawnSync("rustc", ["--version"], { encoding: "utf8" }).status === 0) {
+  const rustTmp = mkdtempSync(join(tmpdir(), "sushi-rust-installer-"));
+  try {
+    const binary = join(rustTmp, "sushi-installer");
+    run("rustc", ["--edition=2021", "-O", "install.rs", "-o", binary]);
+    assert.equal(run(binary, ["--version"]).trim(), "Sushi installer (Rust) 1.0.0");
+    assert.match(run(binary, ["--help"]), /--upgrade/, "the compiled Rust installer documents its options");
+  } finally {
+    rmSync(rustTmp, { recursive: true, force: true });
+  }
+}
 
 // ---- prebuilt compose + image publishing ---------------------------------------
 const compose = parseYaml(read("docker-compose.prebuilt.yml")) as {
@@ -144,6 +188,8 @@ assert.match(dockerfile, /ENV DATA_DIR=\/app\/data/, "data dir is fixed for the 
 const readme = read("README.md");
 for (const command of [
   "scripts/install-vps.sh",
+  "install.rs",
+  "--rust",
   "docker-compose.prebuilt.yml",
   "ghcr.io/sarakplaystore/sushi:latest",
   "python3 install.py",

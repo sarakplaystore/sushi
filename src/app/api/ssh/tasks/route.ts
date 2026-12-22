@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import type { ConnectionCredentials } from "@/types/connection";
 import { runSshCommand } from "@/lib/server/ssh-pool";
 import { getCorsHeaders, verifyRequestAccess } from "@/lib/server/security";
-import { buildHostTasksScript, parseHostTasksOutput } from "@/lib/server/host-tasks";
+import { buildHostTaskStopScript, buildHostTasksScript, parseHostTaskStopOutput, parseHostTasksOutput } from "@/lib/server/host-tasks";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,7 +15,12 @@ export async function OPTIONS(req: NextRequest) {
   });
 }
 
-/** Lists the processes running on the SSH host (read-only). */
+/**
+ * Lists the processes running on the SSH host, or — with `{"action": "stop",
+ * "pid": N, "name": "…"}` — terminates one task: the PID is re-checked against
+ * a fresh listing first (so a reused/stale PID cannot be killed by mistake),
+ * then the task and its children get SIGTERM, and SIGKILL after a grace period.
+ */
 export async function POST(req: NextRequest) {
   const cors = getCorsHeaders(req.headers.get("origin"));
   const auth = await verifyRequestAccess(req.headers);
@@ -26,7 +31,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let body: { credentials?: ConnectionCredentials };
+  let body: { credentials?: ConnectionCredentials; action?: string; pid?: number; name?: string };
   try {
     body = await req.json();
   } catch {
@@ -44,7 +49,58 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const stopPid = body.action === "stop" ? body.pid : undefined;
+  if (body.action === "stop" && (!Number.isInteger(stopPid) || (stopPid as number) < 2)) {
+    return NextResponse.json(
+      { ok: false, error: "A task PID of 2 or more is required to stop a task." },
+      { status: 400, headers: cors }
+    );
+  }
+
   try {
+    if (stopPid !== undefined) {
+      const pid = stopPid as number;
+      // Re-list first: the dialog's rows may be stale, and a recycled PID must
+      // never be signalled just because the same number came back.
+      const { output: listing } = await runSshCommand(creds, {
+        script: buildHostTasksScript(),
+        timeoutMs: 15000,
+        maxWaitMs: 12000,
+      });
+      const current = parseHostTasksOutput(listing).find((task) => task.pid === pid);
+      if (!current) {
+        return NextResponse.json(
+          { ok: false, error: "That task is no longer running; nothing was stopped.", pid },
+          { status: 409, headers: cors }
+        );
+      }
+      if (typeof body.name === "string" && body.name && body.name !== current.name) {
+        return NextResponse.json(
+          { ok: false, error: `PID ${pid} now belongs to ${current.name}, not ${body.name}; nothing was stopped. Refresh the list.`, pid },
+          { status: 409, headers: cors }
+        );
+      }
+      const { output } = await runSshCommand(creds, {
+        script: buildHostTaskStopScript(pid),
+        timeoutMs: 25000,
+        maxWaitMs: 22000,
+      });
+      const result = parseHostTaskStopOutput(output, pid);
+      if (result.ok) {
+        return NextResponse.json(
+          { ok: true, pid, signalled: result.signalled, left: result.left },
+          { headers: { ...cors, "Cache-Control": "private, no-store" } }
+        );
+      }
+      const problems: Record<string, [number, string]> = {
+        refused: [403, "Sushi will not stop that process: it is part of the session itself."],
+        "not-running": [409, "That task is no longer running; nothing was stopped."],
+        failed: [502, "Could not stop that task. The host account may not have permission to signal it (try root / sudo)."],
+      };
+      const [status, error] = problems[result.reason] || problems.failed;
+      return NextResponse.json({ ok: false, error, pid }, { status, headers: cors });
+    }
+
     const { output } = await runSshCommand(creds, {
       script: buildHostTasksScript(),
       timeoutMs: 15000,

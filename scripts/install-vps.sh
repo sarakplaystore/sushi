@@ -19,6 +19,7 @@
 #   bash scripts/install-vps.sh --no-domain                     # skip the domain prompt
 #   bash scripts/install-vps.sh --prebuilt                      # pull ghcr.io image, no build
 #   bash scripts/install-vps.sh --node                          # no Docker: Node.js
+#   bash scripts/install-vps.sh --rust                          # Rust installer: compile install.rs, then install + build
 #
 # It installs Docker if missing, writes a .env with a random SUSHI_AUTH_SECRET,
 # starts Sushi + guacd, waits until /api/system/capabilities answers, and prints
@@ -38,8 +39,8 @@ HTTPS_DOMAIN=""
 SKIP_DOMAIN_PROMPT=0 # --no-domain: never ask for a domain
 PUBLIC_ADDR=""        # this server's public IPv4, when it can be detected
 PUBLIC_ADDR_PRIVATE=0 # 1 when the address we found is only local/private
-FORCED_METHOD=""      # explicit --build / --prebuilt / --node, last flag wins
-MODE="build"          # the effective install method (build | prebuilt | node)
+FORCED_METHOD=""      # explicit --build / --prebuilt / --node / --rust, last flag wins
+MODE="build"          # the effective install method (build | prebuilt | node | rust)
 INSTALL_DIR="${SUSHI_DIR:-$PWD/sushi}"
 WAIT_SECONDS=180
 ASSUME_YES=0
@@ -70,6 +71,8 @@ Usage: bash install-vps.sh [options]
   --build           Build the image from source with Docker Compose
   --prebuilt        Pull the published image instead of building (fastest)
   --node            Install with Node.js instead of Docker
+  --rust            Install with the Rust installer (installs rustc if missing,
+                    compiles install.rs, then installs + builds from source)
   --https DOMAIN    Configure Caddy for HTTPS on DOMAIN (alias: --domain)
   --domain DOMAIN   Same as --https
   --no-domain       Skip the optional "domain for HTTPS" prompt
@@ -87,6 +90,7 @@ while [ $# -gt 0 ]; do
     --build) FORCED_METHOD="build"; shift ;;
     --prebuilt) FORCED_METHOD="prebuilt"; shift ;;
     --node) FORCED_METHOD="node"; shift ;;
+    --rust) FORCED_METHOD="rust"; shift ;;
     --timeout) [ $# -ge 2 ] || die "--timeout requires a value"; WAIT_SECONDS="$2"; shift 2 ;;
     --yes) ASSUME_YES=1; shift ;;
     --reinstall) REINSTALL=1; shift ;;
@@ -110,7 +114,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   [ "$UPGRADE" -eq 0 ] || die "--uninstall and --upgrade cannot be combined."
   [ "$REINSTALL" -eq 0 ] || die "--reinstall and --upgrade cannot be combined."
   [ -z "$HTTPS_DOMAIN" ] || die "--upgrade does not set up HTTPS; rerun with --https your.domain on a normal install."
-  [ -n "$FORCED_METHOD" ] || die "Choose the installed method with --prebuilt, --build, or --node."
+  [ -n "$FORCED_METHOD" ] || die "Choose the installed method with --prebuilt, --build, --node, or --rust."
   [ -f "$INSTALL_DIR/package.json" ] && [ -f "$INSTALL_DIR/.env" ] || die "No existing Sushi installation found at $INSTALL_DIR."
   [ ! -L "$INSTALL_DIR" ] || die "Refusing to uninstall through a symlinked installation directory."
   grep -Eq '"name"[[:space:]]*:[[:space:]]*"sushi"' "$INSTALL_DIR/package.json" || die "This directory is not a Sushi checkout."
@@ -126,21 +130,21 @@ if [ "$UNINSTALL" -eq 1 ]; then
     IFS= read -r answer <"$tty_input" || die "Uninstall cancelled; nothing was changed."
     case "$answer" in y|Y|yes|YES|Yes) ;; *) die "Uninstall cancelled; nothing was changed." ;; esac
   fi
-  if [ "$FORCED_METHOD" = node ]; then
+  if [ "$FORCED_METHOD" = node ] || [ "$FORCED_METHOD" = rust ]; then
     for pid_file in "$INSTALL_DIR/sushi.pid" "$INSTALL_DIR/.sushi/sushi.pid"; do
       if [ -f "$pid_file" ]; then
         old_pid="$(cat "$pid_file")"
         if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
-          die "A process recorded in $pid_file is still running. Stop your Node.js Sushi service using its service manager before uninstalling."
+          die "A process recorded in $pid_file is still running. Stop the existing Sushi service using its service manager before uninstalling."
         fi
       fi
     done
-    warn "Stop any manually managed Node.js Sushi service before continuing; untracked processes cannot be identified safely."
+    warn "Stop any manually managed Sushi (Node.js/Rust) service before continuing; untracked processes cannot be identified safely."
     for artifact in .next node_modules; do
       [ ! -L "$INSTALL_DIR/$artifact" ] || die "Refusing to remove symlinked $INSTALL_DIR/$artifact."
     done
     rm -rf -- "$INSTALL_DIR/.next" "$INSTALL_DIR/node_modules"
-    ok "Removed Node.js build and dependencies. Source and data remain at $INSTALL_DIR."
+    ok "Removed build artifacts and dependencies. Source and data remain at $INSTALL_DIR."
   else
     have docker || die "Docker is required to uninstall the Docker installation."
     SUDO=""
@@ -274,6 +278,8 @@ choose_upgrade() {
   # Method: an explicit flag wins; otherwise detect how Sushi was installed.
   if [ -n "$FORCED_METHOD" ]; then
     MODE="$FORCED_METHOD"
+  elif [ -f "$INSTALL_DIR/.sushi/install-method" ] && [ "$(tr -d '[:space:]' < "$INSTALL_DIR/.sushi/install-method")" = rust ]; then
+    MODE="rust"
   elif [ -f "$INSTALL_DIR/docker-compose.prebuilt.yml" ]; then
     MODE="prebuilt"
   elif [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
@@ -281,7 +287,7 @@ choose_upgrade() {
   elif [ -f "$INSTALL_DIR/sushi.pid" ] || [ -f "$INSTALL_DIR/.sushi/sushi.pid" ]; then
     MODE="node"
   else
-    die "Cannot tell how Sushi was installed at $INSTALL_DIR — pass --prebuilt, --build, or --node."
+    die "Cannot tell how Sushi was installed at $INSTALL_DIR — pass --prebuilt, --build, --node, or --rust."
   fi
 }
 
@@ -332,6 +338,7 @@ method_min_spec() {
     build)    echo "3072 10 2" ;;
     prebuilt) echo "1536 5 1" ;;
     node)     echo "768 3 1" ;;
+    rust)     echo "768 5 1" ;;
     *)        echo "0 0 1" ;;
   esac
 }
@@ -455,11 +462,11 @@ choose_method() {
   fi
   if [ -z "$tty_input" ]; then
     MODE="$recommended"
-    echo "No interactive terminal; using install method $MODE. Options: 1) prebuilt, 2) build, 3) node (override with --build / --prebuilt / --node)."
+    echo "No interactive terminal; using install method $MODE. Options: 1) prebuilt, 2) build, 3) node, 4) rust (override with --build / --prebuilt / --node / --rust)."
     return 0
   fi
   while :; do
-    printf 'Install method [%s] — enter a number or name:\n  1) Docker prebuilt image (recommended)\n  2) Docker build from source\n  3) Node.js install\nSelection: ' "$recommended" >&2
+    printf 'Install method [%s] — enter a number or name:\n  1) Docker prebuilt image (recommended)\n  2) Docker build from source\n  3) Node.js install\n  4) Rust installer (compiles install.rs with rustc, then installs + builds)\nSelection: ' "$recommended" >&2
     IFS= read -r answer <"$tty_input" || die "Method selection cancelled."
     answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
     if [ -z "$answer" ]; then
@@ -472,7 +479,8 @@ choose_method() {
       1|p|prebuilt|images|fastest) MODE="prebuilt" ;;
       2|b|build) MODE="build" ;;
       3|n|node|nodejs) MODE="node" ;;
-      *) warn "Choose 1 (prebuilt), 2 (build), or 3 (node)."; continue ;;
+      4|r|rust|rs|cargo) MODE="rust" ;;
+      *) warn "Choose 1 (prebuilt), 2 (build), 3 (node), or 4 (rust)."; continue ;;
     esac
     spec_warn "$MODE"
     return 0
@@ -590,6 +598,7 @@ check_domain_dns() {
 # Optional domain prompt. Pressing Enter (or having no terminal) skips HTTPS and
 # leaves Sushi on its plain http://<ip>:<port> URL.
 ask_domain() {
+  [ "$MODE" != rust ] || return 0
   [ "$UPGRADE" -eq 0 ] || return 0
   [ -z "$HTTPS_DOMAIN" ] || return 0
   [ "$SKIP_DOMAIN_PROMPT" -eq 0 ] || return 0
@@ -715,6 +724,27 @@ confirm_existing_container() {
   printf 'Continue and potentially restart it? [y/N]: ' >&2
   IFS= read -r answer <"$tty_input" || die "Installation cancelled; the running container was not changed."
   case "$answer" in y|Y|yes|YES|Yes) ;; *) die "Installation cancelled; the running container was not changed." ;; esac
+}
+
+ensure_rustc() {
+  if have rustc; then
+    RUSTC_BIN="$(command -v rustc)"
+    ok "Rust compiler $(rustc --version)"
+    return 0
+  fi
+  if [ -x "$HOME/.cargo/bin/rustc" ]; then
+    RUSTC_BIN="$HOME/.cargo/bin/rustc"
+    ok "Rust compiler $($RUSTC_BIN --version)"
+    return 0
+  fi
+  have curl || die "Rust is not installed and curl is unavailable to install it. Install Rust from https://rustup.rs (or install curl), then rerun."
+  bold "Installing Rust (rustup, minimal profile)…"
+  if ! curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path; then
+    die "Rust installation failed. Install Rust from https://rustup.rs, then rerun."
+  fi
+  [ -x "$HOME/.cargo/bin/rustc" ] || die "Rust installation finished, but rustc was not found in ~/.cargo/bin. Check the rustup output above, or add ~/.cargo/bin to your PATH and rerun."
+  RUSTC_BIN="$HOME/.cargo/bin/rustc"
+  ok "Rust installed ($($RUSTC_BIN --version))"
 }
 
 ensure_node() {
@@ -956,6 +986,43 @@ case "$MODE" in
     wait_for_http || die "Sushi did not become healthy. Check the Docker Compose logs before retrying."
     install_systemd_service
     setup_https
+    ;;
+
+  rust)
+    ensure_git_and_curl
+    ensure_rustc
+    rust_tmp="$(mktemp -d)" || die "Could not create a temporary directory for the Rust installer."
+    rust_source=""
+    rust_script_path="${BASH_SOURCE[0]:-}"
+    if [ -n "$rust_script_path" ] && [ -f "$rust_script_path" ]; then
+      rust_candidate="$(cd "$(dirname "$rust_script_path")" && pwd)/../install.rs"
+      [ -f "$rust_candidate" ] && rust_source="$rust_candidate"
+    fi
+    if [ -z "$rust_source" ] && [ -f "$INSTALL_DIR/install.rs" ]; then
+      rust_source="$INSTALL_DIR/install.rs"
+    fi
+    if [ -z "$rust_source" ]; then
+      rust_source="$rust_tmp/install.rs"
+      if ! curl -fsSL "$RAW_URL/install.rs" -o "$rust_source"; then
+        rm -rf "$rust_tmp"
+        die "Could not download install.rs from $RAW_URL/install.rs — check your internet connection, or run from a Sushi checkout."
+      fi
+    fi
+    bold "Compiling the Rust installer (install.rs)…"
+    if ! "$RUSTC_BIN" --edition=2021 -O "$rust_source" -o "$rust_tmp/sushi-installer"; then
+      rm -rf "$rust_tmp"
+      die "Could not compile install.rs with rustc. Check that \`rustc --version\` works, then rerun."
+    fi
+    ok "Rust installer compiled"
+    [ -z "$HTTPS_DOMAIN" ] || warn "HTTPS/Caddy setup is not handled by the Rust installer; put HTTPS in front of Sushi manually (or rerun with --node --https)."
+    rust_args=(--dir "$INSTALL_DIR" --port "$PORT" --timeout "$WAIT_SECONDS")
+    [ "$UPGRADE" -eq 1 ] && rust_args+=(--upgrade)
+    [ "$REINSTALL" -eq 1 ] && rust_args+=(--reinstall)
+    bold "Running the Rust installer — it downloads, builds and starts Sushi…"
+    rust_status=0
+    "$rust_tmp/sushi-installer" "${rust_args[@]}" || rust_status=$?
+    rm -rf "$rust_tmp"
+    exit "$rust_status"
     ;;
 
   node)

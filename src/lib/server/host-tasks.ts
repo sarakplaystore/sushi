@@ -1,7 +1,8 @@
 /**
- * Behind the "Running tasks" button: lists the processes of an SSH host.
+ * Behind the "Running tasks" button: lists the processes of an SSH host and,
+ * on request, terminates one task (see the stop script at the bottom).
  *
- * Read-only, no root. `comm` can contain spaces ("tmux: server"), so it is listed
+ * Listing is read-only, no root. `comm` can contain spaces ("tmux: server"), so it is listed
  * on its own and joined to the other columns by PID. Linux procps and macOS / BSD
  * `ps` both accept these options.
  */
@@ -83,4 +84,100 @@ export function parseHostTasksOutput(output: string): HostTask[] {
     throw new Error("This host's `ps` command cannot list tasks.");
   }
   return tasks.sort((a, b) => b.cpu - a.cpu || b.memory - a.memory || a.pid - b.pid).slice(0, MAX_TASKS);
+}
+
+const STOPPED = "SUSHI_TASK_STOPPED";
+const STOP_ERROR = "SUSHI_TASK_STOP_ERROR";
+
+export interface HostTaskStopResult {
+  pid: number;
+  /** True when the terminator reports the task (and its children) were signalled. */
+  ok: boolean;
+  /** How many processes were signalled, when the host could count them. */
+  signalled: number;
+  /** Short machine reason when `ok` is false: refused, not-running or failed. */
+  reason: string;
+  /** Processes still listed after SIGKILL was sent (zombies do not die). */
+  left: number;
+}
+
+/**
+ * Script that terminates one task and its descendants: SIGTERM first, then
+ * SIGKILL for whatever survives a short grace period. PIDs 1 and this
+ * script's own ancestors are refused, so a stray click cannot take the host
+ * (or the SSH session running the script) down with it. Processes owned by
+ * someone else need root for the signal; passwordless sudo is tried when a
+ * plain `kill` is refused. The outcome is one marker line the route parses:
+ * `SUSHI_TASK_STOPPED pid=… count=…` or `SUSHI_TASK_STOP_ERROR pid=… reason=…`.
+ */
+export function buildHostTaskStopScript(pid: number): string {
+  if (!Number.isInteger(pid) || pid < 2) {
+    throw new Error("A task PID of 2 or more is required.");
+  }
+  return [
+    `__sushi_pid=${pid}`,
+    // Refuse this script's own ancestors (its shell, sshd, …): terminating
+    // one of them would end the session that is doing the terminating.
+    "__sushi_cur=$PPID; __sushi_step=0",
+    'while [ -n "$__sushi_cur" ] && [ "$__sushi_cur" -gt 1 ] 2>/dev/null && [ "$__sushi_step" -lt 16 ]; do',
+    '  if [ "$__sushi_cur" = "$__sushi_pid" ]; then',
+    `    echo ${STOP_ERROR} pid=$__sushi_pid reason=refused; exit 0`,
+    "  fi",
+    '  __sushi_next=$(ps -o ppid= -p "$__sushi_cur" 2>/dev/null | tr -d " ")',
+    '  [ -n "$__sushi_next" ] && [ "$__sushi_next" != "$__sushi_cur" ] || break',
+    "  __sushi_cur=$__sushi_next; __sushi_step=$((__sushi_step + 1))",
+    "done",
+    // Existence via `ps`, not `kill -0`: signalling someone else's process
+    // fails with EPERM even though it clearly exists.
+    `if ! ps -p "$__sushi_pid" >/dev/null 2>&1; then`,
+    `  echo ${STOP_ERROR} pid=$__sushi_pid reason=not-running; exit 0`,
+    "fi",
+    // The task and its descendants, children first. Breadth-first over the
+    // `ps` table, so no pgrep dependency and no PID can be collected twice.
+    "__sushi_targets=$(ps -eo pid= -o ppid= 2>/dev/null | awk -v root=\"$__sushi_pid\" '",
+    "  { pp[$1] = $2; ids[++n] = $1 }",
+    "  END {",
+    "    seen[root] = 1; queue[1] = root; qh = 1; qt = 1",
+    "    while (qh <= qt) {",
+    "      cur = queue[qh++]",
+    "      for (i = 1; i <= n; i++) if (pp[ids[i]] == cur && !seen[ids[i]]) { seen[ids[i]] = 1; queue[++qt] = ids[i] }",
+    "    }",
+    "    for (i = qt; i >= 1; i--) print queue[i]",
+    "  }')",
+    '[ -n "$__sushi_targets" ] || __sushi_targets=$__sushi_pid',
+    "__sushi_signal() {",
+    '  # $1 = signal, rest = pids. Plain kill first; passwordless sudo only as fallback.',
+    '  __sushi_sig=$1; shift',
+    '  kill -"$__sushi_sig" "$@" 2>/dev/null || sudo -n kill -"$__sushi_sig" "$@" 2>/dev/null',
+    "}",
+    "__sushi_count=0; __sushi_failed=0",
+    "for __sushi_p in $__sushi_targets; do",
+    '  if __sushi_signal TERM "$__sushi_p"; then __sushi_count=$((__sushi_count + 1)); else __sushi_failed=1; fi',
+    "done",
+    "sleep 1 2>/dev/null || sleep 1",
+    "__sushi_left=0",
+    "for __sushi_p in $__sushi_targets; do",
+    '  if ps -p "$__sushi_p" >/dev/null 2>&1; then',
+    '    __sushi_left=$((__sushi_left + 1))',
+    '    __sushi_signal KILL "$__sushi_p" || true',
+    "  fi",
+    "done",
+    'if [ "$__sushi_count" -gt 0 ]; then',
+    `  echo ${STOPPED} pid=$__sushi_pid count=$__sushi_count left=$__sushi_left`,
+    'elif [ "$__sushi_failed" -ne 0 ]; then',
+    `  echo ${STOP_ERROR} pid=$__sushi_pid reason=failed`,
+    "else",
+    `  echo ${STOP_ERROR} pid=$__sushi_pid reason=not-running`,
+    "fi",
+  ].join("\n");
+}
+
+/** Parses `buildHostTaskStopScript` output. */
+export function parseHostTaskStopOutput(output: string, pid: number): HostTaskStopResult {
+  const stopped = new RegExp(`${STOPPED} pid=${pid} count=(\\d+) left=(\\d+)`).exec(output);
+  if (stopped) {
+    return { pid, ok: true, signalled: Number(stopped[1]), reason: "", left: Number(stopped[2]) };
+  }
+  const refused = new RegExp(`${STOP_ERROR} pid=${pid} reason=([\\w-]+)`).exec(output);
+  return { pid, ok: false, signalled: 0, reason: refused?.[1] || "failed", left: 0 };
 }

@@ -7,6 +7,7 @@ Sushi — one-click installer (Python 3.9+, no third-party packages).
     python3 install.py --prebuilt       # pull the published image (fastest; Docker)
     python3 install.py --docker         # use Docker Compose and build from source
     python3 install.py --node           # force the Node.js install
+    python3 install.py --rust           # Rust installer: compile install.rs, then install + build
     python3 install.py --port 8080      # pick a port without prompting
     python3 install.py --dir ~/sushi    # pick an install directory
     python3 install.py --no-start       # install + build only
@@ -14,7 +15,8 @@ Sushi — one-click installer (Python 3.9+, no third-party packages).
 
 Without --port or a PORT environment variable, the installer asks for the web UI
 port before doing anything else. Likewise, without --docker / --prebuilt / --node
-it asks how to install — pressing Enter accepts a recommendation that is checked
+it asks how to install (option 4 compiles and runs the std-only Rust installer
+in install.rs, which then does the same source install) — pressing Enter accepts a recommendation that is checked
 against this VPS's specs (RAM, CPUs, free disk, Docker): the pull-and-run
 prebuilt image when Docker works and the machine has the headroom for it, the
 lighter Node.js install otherwise (the Docker build from source is the heaviest
@@ -260,6 +262,9 @@ METHOD_SPECS = {
     "build": (3072, 10, 2),
     "prebuilt": (1536, 5, 1),
     "node": (768, 3, 1),
+    # The Rust installer itself is tiny to compile, but provisioning rustup
+    # (when rustc is missing) leaves a toolchain behind, so allow for that.
+    "rust": (768, 5, 1),
 }
 
 
@@ -762,17 +767,19 @@ METHOD_ALIASES = {
     "prebuilt": ("prebuilt", "p", "images", "fastest"),
     "build": ("build", "b", "docker"),
     "node": ("node", "n", "nodejs"),
+    "rust": ("rust", "r", "rs", "cargo"),
 }
 
 EXPLICIT_METHOD_FLAGS = {
     "--docker": "build",
     "--prebuilt": "prebuilt",
     "--node": "node",
+    "--rust": "rust",
 }
 
 
 def explicit_method(argv: list[str]) -> str | None:
-    """Explicit --docker/--prebuilt/--node (last flag wins), or None."""
+    """Explicit --docker/--prebuilt/--node/--rust (last flag wins), or None."""
     chosen = None
     for token in argv:
         if token in EXPLICIT_METHOD_FLAGS:
@@ -783,7 +790,7 @@ def explicit_method(argv: list[str]) -> str | None:
 def choose_method(args: argparse.Namespace, argv: list[str], source=None) -> str:
     """Pick the install method.
 
-    --docker / --prebuilt / --node win outright; otherwise ask interactively.
+    --docker / --prebuilt / --node / --rust win outright; otherwise ask interactively.
     The bracketed default — and the answer when the user just presses Enter —
     comes from recommended_method(): a spec check of this VPS (RAM, CPUs, free
     disk, Docker), so Enter never selects a method heavier than the machine can
@@ -805,11 +812,11 @@ def choose_method(args: argparse.Namespace, argv: list[str], source=None) -> str
     if not tty.available():
         print(
             f"No interactive terminal; using install method {recommended}. "
-            "Options: 1) prebuilt, 2) build, 3) node "
-            "(override with --prebuilt / --docker / --node)."
+            "Options: 1) prebuilt, 2) build, 3) node, 4) rust "
+            "(override with --prebuilt / --docker / --node / --rust)."
         )
         return recommended
-    method_numbers = {"1": "prebuilt", "2": "build", "3": "node"}
+    method_numbers = {"1": "prebuilt", "2": "build", "3": "node", "4": "rust"}
     try:
         while True:
             print(
@@ -817,6 +824,7 @@ def choose_method(args: argparse.Namespace, argv: list[str], source=None) -> str
                 f"  1) Docker prebuilt image (recommended)\n"
                 f"  2) Docker build from source\n"
                 f"  3) Node.js install\n"
+                f"  4) Rust installer (compiles install.rs with rustc, then installs + builds)\n"
                 "Selection: ",
                 file=sys.stderr,
                 flush=True,
@@ -840,7 +848,7 @@ def choose_method(args: argparse.Namespace, argv: list[str], source=None) -> str
                 if answer in aliases:
                     warn_if_over_specs(method, specs)
                     return method
-            warn("Choose 1 (prebuilt), 2 (build), or 3 (node).")
+            warn("Choose 1 (prebuilt), 2 (build), 3 (node), or 4 (rust).")
     finally:
         tty.close()
 
@@ -892,6 +900,108 @@ def write_env_port(target: str, port: int) -> None:
         ok(f"Created .env with a random SUSHI_AUTH_SECRET (port {port})")
     else:
         ok("Updated the port in .env")
+
+
+# --------------------------------------------------------------------------- #
+# rust install path (option 4): boot the std-only Rust installer in install.rs
+# --------------------------------------------------------------------------- #
+def ensure_rustc() -> str:
+    """Return a rustc binary, installing Rust with rustup when it is missing."""
+    found = which("rustc")
+    if found:
+        try:
+            version = subprocess.run(
+                [found, "--version"], capture_output=True, text=True, timeout=20
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            version = ""
+        ok(f"Rust compiler {version}" if version else "Rust compiler")
+        return found
+    cargo_rustc = os.path.join(os.path.expanduser("~"), ".cargo", "bin", "rustc")
+    if os.path.isfile(cargo_rustc):
+        ok("Rust compiler (already installed by rustup)")
+        return cargo_rustc
+    if which("curl") is None:
+        fail(
+            "Rust is not installed and curl is unavailable to install it.",
+            "Install Rust from https://rustup.rs (or install curl), then rerun with --rust.",
+        )
+    step("Installing Rust (rustup, minimal profile)…")
+    if run([
+        "bash", "-c",
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path",
+    ]) != 0:
+        fail(
+            "Rust installation failed.",
+            "Install Rust from https://rustup.rs, then rerun with --rust.",
+        )
+    if not os.path.isfile(cargo_rustc):
+        fail(
+            "Rust installation finished, but rustc was not found in ~/.cargo/bin.",
+            "Check the rustup output above, or add ~/.cargo/bin to your PATH and rerun.",
+        )
+    ok("Rust installed")
+    return cargo_rustc
+
+
+def _rust_installer_source(args: argparse.Namespace, target: str, tmp: str) -> str:
+    """Locate install.rs: beside this script, in an existing checkout, or from GitHub."""
+    candidates = []
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        script_dir = ""
+    if script_dir:
+        candidates.append(os.path.join(script_dir, "install.rs"))
+    candidates.append(os.path.join(target, "install.rs"))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    url = f"https://raw.githubusercontent.com/{REPO}/{args.branch}/install.rs"
+    destination = os.path.join(tmp, "install.rs")
+    try:
+        with urllib.request.urlopen(url, timeout=120) as response:
+            with open(destination, "wb") as handle:
+                shutil.copyfileobj(response, handle)
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as error:
+        fail(
+            f"Could not download the Rust installer from {url}",
+            f"{error} — check your internet connection, or run from a Sushi checkout that contains install.rs.",
+        )
+    return destination
+
+
+def install_with_rust(args: argparse.Namespace, target: str) -> int:
+    """Option 4: compile install.rs with rustc and let it do the source install."""
+    rustc = ensure_rustc()
+    with tempfile.TemporaryDirectory() as tmp:
+        source = _rust_installer_source(args, target, tmp)
+        binary = os.path.join(tmp, "sushi-installer")
+        step("Compiling the Rust installer (install.rs)…")
+        if run([rustc, "--edition=2021", "-O", source, "-o", binary]) != 0:
+            fail(
+                "Could not compile install.rs with rustc.",
+                "Check that `rustc --version` works, then rerun with --rust.",
+            )
+        ok("Rust installer compiled")
+        command = [
+            binary,
+            "--dir", target,
+            "--port", str(args.port),
+            "--host", args.host,
+            "--branch", args.branch,
+            "--timeout", str(args.timeout),
+        ]
+        if getattr(args, "data_dir", None):
+            command += ["--data-dir", args.data_dir]
+        if args.foreground:
+            command.append("--foreground")
+        if args.no_start:
+            command.append("--no-start")
+        if args.upgrade:
+            command.append("--upgrade")
+        step("Running the Rust installer (it downloads, builds and starts Sushi)…")
+        return run(command)
 
 
 # --------------------------------------------------------------------------- #
@@ -1073,6 +1183,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--docker", action="store_true", help="force Docker Compose with a build from source (Sushi + guacd)")
     parser.add_argument("--prebuilt", action="store_true", help="pull the published Sushi image instead of building (fastest; Docker must work)")
     parser.add_argument("--node", action="store_true", help="force the Node.js install (no Docker)")
+    parser.add_argument("--rust", action="store_true", help="install with the Rust installer (installs rustc if missing, compiles install.rs, then installs + builds from source)")
     parser.add_argument("--foreground", action="store_true", help="keep the server attached to this terminal")
     parser.add_argument("--no-start", action="store_true", help="install and build, but do not start the server")
     parser.add_argument("--timeout", type=int, default=180, help="seconds to wait for the health check (default: 180)")
@@ -1131,7 +1242,15 @@ def main(argv: list[str]) -> int:
         # Method: an explicit flag wins; otherwise detect how Sushi was installed.
         args.method = explicit_method(argv)
         if args.method is None:
-            if os.path.isfile(os.path.join(target, "docker-compose.prebuilt.yml")):
+            marker = os.path.join(target, ".sushi", "install-method")
+            try:
+                with open(marker, encoding="utf-8", errors="replace") as handle:
+                    installed_method = handle.read().strip()
+            except OSError:
+                installed_method = ""
+            if installed_method == "rust":
+                args.method = "rust"
+            elif os.path.isfile(os.path.join(target, "docker-compose.prebuilt.yml")):
                 args.method = "prebuilt"
             elif os.path.isfile(os.path.join(target, "docker-compose.yml")):
                 args.method = "build"
@@ -1142,7 +1261,7 @@ def main(argv: list[str]) -> int:
             else:
                 fail(
                     f"Cannot tell how Sushi was installed at {target} — "
-                    "pass --prebuilt, --build, or --node.",
+                    "pass --prebuilt, --build, --node, or --rust.",
                 )
         print(Style.dim(f"  Port {args.port} · Method: {args.method} · Upgrade"))
     else:
@@ -1154,6 +1273,8 @@ def main(argv: list[str]) -> int:
 
     if args.method == "node":
         return install_with_node(args, target)
+    if args.method == "rust":
+        return install_with_rust(args, target)
     return install_with_docker(args, target)
 
 

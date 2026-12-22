@@ -75,6 +75,81 @@ async function main() {
   assert.match((await open("", { [SITE]: blocked })).error, /^Could not reach Sushi/, "the browser's own wording is never shown");
   assert.equal((await open("", { [SITE]: silent })).error, "The host took too long to answer.");
 
+  // ---- terminating a task from the dialog -----------------------------------
+  const both: Answer = () => Response.json({ ok: true, tasks: [
+    { pid: 42, name: "server.js", command: "node server.js", user: "ubuntu", cpu: 1, memory: 2, elapsed: "01:00", system: false },
+    { pid: 43, name: "worker", command: "python3 worker.py", user: "ubuntu", cpu: 1, memory: 2, elapsed: "02:00", system: false },
+  ] });
+  const onlyWorker: Answer = () => Response.json({ ok: true, tasks: [
+    { pid: 43, name: "worker", command: "python3 worker.py", user: "ubuntu", cpu: 1, memory: 2, elapsed: "02:00", system: false },
+  ] });
+
+  /** Opens the dialog, terminates PID 42 through the two-step confirm, reports what happened. */
+  async function stopFlow(answers: { list: Answer[]; stop: Record<string, Answer> }) {
+    const asked: string[] = [];
+    let lists = 0;
+    limit = 1;
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      init.signal!.throwIfAborted();
+      const body = JSON.parse(String(init.body ?? "{}")) as { action?: string; pid?: number; name?: string };
+      asked.push(String(url) + (body.action ? `:${body.action}` : ""));
+      if (body.action === "stop") {
+        assert.equal(body.pid, 42);
+        assert.equal(body.name, "server.js");
+        return answers.stop[String(url)](init.signal!);
+      }
+      const answer = answers.list[Math.min(lists++, answers.list.length - 1)];
+      return answer(init.signal!);
+    }) as typeof fetch;
+    const container = document.getElementById("root")!;
+    const root = createRoot(container);
+    await act(async () => root.render(<RunningTasksButton profile={profile} gatewaySettings={{ gatewayUrl: gateway, gatewayToken: "token" }} />));
+    const flush = () => act(async () => { await new Promise((resolve) => realSetTimeout(resolve, 30)); });
+    const button = (label: string) =>
+      [...container.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === label);
+    await act(async () => container.querySelector("button")!.click());
+    await flush();
+    assert.equal(container.querySelectorAll("tbody tr").length, 2, "both tasks listed before stopping");
+    await act(async () => button("Terminate server.js (PID 42)")!.click());
+    await flush();
+    assert.ok(button("Confirm terminate server.js (PID 42)"), "the first click only asks for confirmation");
+    await act(async () => button("Confirm terminate server.js (PID 42)")!.click());
+    await flush();
+    await flush();
+    const shown = {
+      asked,
+      rows: container.querySelectorAll("tbody tr").length,
+      error: container.querySelector("[role='alert']")?.textContent ?? "",
+      notice: [...container.querySelectorAll("p")].map((p) => p.textContent ?? "").find((t) => t.startsWith("Stopped")) ?? "",
+    };
+    await act(async () => root.unmount());
+    return shown;
+  }
+
+  const stopOk: Answer = () => Response.json({ ok: true, pid: 42, signalled: 2, left: 0 });
+  assert.deepEqual(
+    await stopFlow({ list: [both, onlyWorker], stop: { [GATEWAY]: stopOk } }),
+    { asked: [GATEWAY, `${GATEWAY}:stop`, GATEWAY], rows: 1, error: "", notice: "Stopped server.js (PID 42) and 1 child process." },
+    "a stopped task is reported and the list refreshes without it",
+  );
+  assert.deepEqual(
+    await stopFlow({ list: [both], stop: { [GATEWAY]: failed(502, "Could not stop that task.") } }),
+    { asked: [GATEWAY, `${GATEWAY}:stop`], rows: 2, error: "Could not stop that task.", notice: "" },
+    "a failed stop is shown and the task stays listed",
+  );
+  assert.deepEqual(
+    await stopFlow({ list: [both, onlyWorker], stop: { [GATEWAY]: failed(404, "not served"), [SITE]: stopOk } }),
+    { asked: [GATEWAY, `${GATEWAY}:stop`, `${SITE}:stop`, GATEWAY], rows: 1, error: "", notice: "Stopped server.js (PID 42) and 1 child process." },
+    "an older gateway without the stop route falls back to this site",
+  );
+  // An old gateway answers a stop with a plain list (200, tasks, no result):
+  // that must fall back too, never be mistaken for "stopped".
+  assert.deepEqual(
+    await stopFlow({ list: [both, onlyWorker], stop: { [GATEWAY]: both, [SITE]: stopOk } }),
+    { asked: [GATEWAY, `${GATEWAY}:stop`, `${SITE}:stop`, GATEWAY], rows: 1, error: "", notice: "Stopped server.js (PID 42) and 1 child process." },
+    "a gateway list in reply to stop falls back to this site",
+  );
+
   dom.window.close();
   console.log("Running tasks gateway fallback tests passed.");
 }

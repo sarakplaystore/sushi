@@ -49,6 +49,7 @@ import {
   shareManagementUrl,
 } from "@/lib/client/shared-ssh";
 import { TerminalToolbar } from "./TerminalToolbar";
+import { RunningTasksButton } from "./RunningTasksButton";
 import { ShareSessionModal, type ShareStartOptions } from "./ShareSessionModal";
 import { DEFAULT_TERMINAL_FONT_SIZE, TerminalFontSizeControl } from "./TerminalFontSizeControl";
 import { normalizeShareGateway } from "@/lib/share-gateway";
@@ -3447,6 +3448,8 @@ export function SshTerminalSession({
             <Cpu className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Check status</span>
           </button>
+
+          <RunningTasksButton profile={profile} gatewaySettings={gatewaySettings} />
 
           {/* Reconnect */}
           <button

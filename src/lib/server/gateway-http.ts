@@ -15,6 +15,7 @@ const routes = {
   "/api/ssh/sysinfo": () => import("../../app/api/ssh/sysinfo/route"),
   "/api/ssh/exec/run": () => import("../../app/api/ssh/exec/run/route"),
   "/api/ssh/exec/stop": () => import("../../app/api/ssh/exec/stop/route"),
+  "/api/ssh/tasks": () => import("../../app/api/ssh/tasks/route"),
   "/api/rdp/probe": () => import("../../app/api/rdp/probe/route"),
 } as const;
 

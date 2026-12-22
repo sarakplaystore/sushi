@@ -216,3 +216,19 @@ export interface SessionTab {
   createdAt: number;
   initialPath?: string;
 }
+
+/** One process on an SSH host, as listed by the "Running tasks" button. */
+export interface HostTask {
+  pid: number;
+  name: string;
+  user: string;
+  /** Percent of one CPU core. */
+  cpu: number;
+  /** Percent of physical memory. */
+  memory: number;
+  /** `ps` elapsed time: [[days-]hours:]minutes:seconds. */
+  elapsed: string;
+  command: string;
+  /** A kernel thread rather than a program. */
+  system: boolean;
+}

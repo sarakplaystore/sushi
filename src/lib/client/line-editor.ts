@@ -15,6 +15,8 @@
  *   Alt+B/F    move by word (and Ctrl+← / Ctrl+→)
  *   Ctrl+L     clear the screen (the caller redraws)
  *   Ctrl+C     interrupt
+ *   Tab        complete the folder/file name being typed (the caller lists the
+ *              host folder and applies the completion — see path-completion.ts)
  *
  * Everything is a pure function of (state, input) so the behaviour is unit
  * tested without a browser, and so bracketed paste arrives as literal text
@@ -56,6 +58,8 @@ export type LineEditorAction =
   | { kind: "interrupt" }
   /** Ctrl+L. */
   | { kind: "clear-screen"; state: LineEditorState }
+  /** Tab: the caller must fetch the folder listing and complete the word. */
+  | { kind: "complete"; state: LineEditorState }
   /** Ctrl+D on an empty line / `exit` — the caller decides what closing means. */
   | { kind: "eof" };
 
@@ -425,9 +429,10 @@ export function applyLineInput(
         index += 1;
         continue;
       case "\t": {
-        // Tab is a literal tab: the remote shell's completion cannot run here.
-        state = insertText(state, "\t");
-        actions.push({ kind: "redraw", state });
+        // Tab completes instead of inserting a literal tab: the serverless
+        // shell has no remote readline, so the component lists the folders on
+        // the host and hands the match back (see path-completion.ts).
+        actions.push({ kind: "complete", state });
         index += 1;
         continue;
       }

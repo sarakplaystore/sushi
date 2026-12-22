@@ -97,6 +97,14 @@ import {
   type LineEditorState,
 } from "@/lib/client/line-editor";
 import {
+  completePath,
+  formatPathCompletionCandidates,
+  getPathCompletionContext,
+  pathCompletionCandidatesFromSftpEntries,
+  resolvePathCompletionDirectory,
+  type PathCompletionCandidate,
+} from "@/lib/client/path-completion";
+import {
   createKeyBatcher,
   sendKeyChannelInput,
   type ExecKeyChannel,
@@ -729,6 +737,22 @@ export function SshTerminalSession({
    * Delete edit the line being typed instead of being dropped (see line-editor.ts).
    */
   const lineEditorRef = useRef<LineEditorState>(emptyLineEditorState());
+  /**
+   * Tab-completion state for the serverless line. A listing fetch is async, so
+   * every Tab takes a request number and snapshots the line: if the user typed
+   * anything since (or submitted), the answer is stale and dropped. The session
+   * remembers an ambiguous folder so the next Tab can list it instead of
+   * fetching the same folder again.
+   */
+  const completionRequestRef = useRef(0);
+  const completionSessionRef = useRef<{
+    tokenStart: number;
+    directory: string;
+    candidates: PathCompletionCandidate[];
+    stage: "new" | "beeped" | "listed";
+  } | null>(null);
+  /** Folder listings fetched for completion, cleared whenever a command runs. */
+  const completionListCacheRef = useRef(new Map<string, PathCompletionCandidate[]>());
   const historyRef = useRef<string[]>([]);
   const execBusyRef = useRef<boolean>(false);
   // Root mode: after `sudo su` / `sudo -i` every command runs through sudo.
@@ -749,6 +773,70 @@ export function SshTerminalSession({
     termRef.current?.focus();
     termInputHandlerRef.current?.(seq);
   }, []);
+
+  /**
+   * Lists one folder on the host for Tab completion, through the same SFTP
+   * route the file browser uses. The serverless shell has no remote readline
+   * to ask, and a structured listing beats scraping `ls` output (names with
+   * spaces or newlines survive). In root mode the listing runs elevated too,
+   * so `/root` completes like the commands that will use the path.
+   */
+  const listCompletionEntries = useCallback(
+    async (path: string): Promise<PathCompletionCandidate[]> => {
+      const credentials: ConnectionCredentials = {
+        host: profile.host,
+        port: profile.port,
+        username: profile.username,
+        authMethod: profile.authMethod,
+        password: profile.password,
+        privateKey: profile.privateKey,
+        passphrase: profile.passphrase,
+      };
+      const elevatedUser = elevatedUserRef.current;
+      if (elevatedUser && profile.username.trim() !== "root") {
+        credentials.sftpElevate = {
+          user: elevatedUser,
+          ...(sudoPasswordRef.current ? { password: sudoPasswordRef.current } : {}),
+        };
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch("/api/sftp/list", {
+          method: "POST",
+          headers: getAuthHeaders(gatewaySettings),
+          signal: controller.signal,
+          body: JSON.stringify({ credentials, path }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          entries?: Array<{ name?: unknown; type?: unknown; targetType?: unknown }>;
+        };
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        return pathCompletionCandidatesFromSftpEntries(
+          (data.entries || []).filter(
+            (entry): entry is { name: string; type: string; targetType?: string } =>
+              typeof entry.name === "string" && typeof entry.type === "string"
+          )
+        );
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") {
+          throw new Error("Timed out listing that folder on the host.");
+        }
+        throw err instanceof Error ? err : new Error("Could not list that folder on the host.");
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    [gatewaySettings, profile]
+  );
+  const listCompletionEntriesRef = useRef(listCompletionEntries);
+  useEffect(() => {
+    listCompletionEntriesRef.current = listCompletionEntries;
+  }, [listCompletionEntries]);
 
   useEffect(() => {
     cwdRef.current = currentCwd;
@@ -2189,6 +2277,136 @@ export function SshTerminalSession({
 
       // Handle user keystrokes across both WS and Serverless modes
       const rebootInput = new RebootInputTracker();
+
+      /**
+       * Prints a line under the prompt without losing the half-typed command:
+       * the candidate list (or a completion error) goes below, then the prompt
+       * and line are drawn again on a fresh row exactly as they were.
+       */
+      const writeBelowCurrentLine = (text: string) => {
+        const state = lineEditorRef.current;
+        term.write(`\r\n${text}\r\n`);
+        term.write(redrawToText(promptTextRef.current, state, term.cols));
+      };
+
+      /**
+       * One Tab in the serverless shell. The folder listing is fetched for the
+       * folder named by the word under the caret; the shared helper then
+       * completes the longest shared prefix (folders gain `/`). A second Tab
+       * with nothing left to complete beeps, a third lists the candidates —
+       * the rhythm a real shell teaches. Anything typed while the listing is
+       * on its way makes the answer stale, and it is dropped.
+       */
+      const completeServerlessLine = async (requested: LineEditorState) => {
+        const requestId = (completionRequestRef.current += 1);
+        const isStale = () =>
+          disposed ||
+          requestId !== completionRequestRef.current ||
+          lineEditorRef.current.line !== requested.line ||
+          lineEditorRef.current.cursor !== requested.cursor ||
+          modeRef.current !== "serverless" ||
+          execBusyRef.current ||
+          followingRunRef.current ||
+          secretPromptRef.current !== null ||
+          connectFailureRef.current !== null;
+
+        const context = getPathCompletionContext(requested.line, requested.cursor);
+        // `cd` and friends only ever take folders; everywhere else files count too.
+        const beforeToken = requested.line.slice(0, context.tokenStart).trim();
+        const commandWord =
+          beforeToken.split(/\s+/).filter(Boolean)[0]?.replace(/^['"]|['"]$/g, "") ?? "";
+        const directoriesOnly =
+          !commandWord || ["cd", "chdir", "pushd", "rmdir"].includes(commandWord);
+
+        const session = completionSessionRef.current;
+        const reusable =
+          session !== null &&
+          session.tokenStart === context.tokenStart &&
+          session.directory === context.directory &&
+          session.candidates.some((candidate) => candidate.name.startsWith(context.base));
+
+        let result;
+        if (reusable) {
+          result = completePath(requested.line, requested.cursor, session.candidates, {
+            directoriesOnly,
+          });
+        } else {
+          completionSessionRef.current = null;
+          const listPath = resolvePathCompletionDirectory(context.directory, cwdRef.current);
+          const cacheKey = `${elevatedUserRef.current ?? profile.username}:${listPath}`;
+          let entries = completionListCacheRef.current.get(cacheKey);
+          try {
+            if (!entries) {
+              entries = await listCompletionEntriesRef.current(listPath);
+              completionListCacheRef.current.set(cacheKey, entries);
+            }
+          } catch (err) {
+            if (isStale()) return;
+            completionSessionRef.current = null;
+            term.write("\a");
+            const message = (err instanceof Error ? err.message : "Could not list that folder.")
+              .replace(/[\u0000-\u001f\u007f]/g, " ")
+              .trim();
+            writeBelowCurrentLine(
+              `\x1b[33mTab completion unavailable: ${message || "could not list that folder."}\x1b[0m`
+            );
+            return;
+          }
+          if (isStale()) return;
+          result = completePath(requested.line, requested.cursor, entries, { directoriesOnly });
+        }
+
+        if (isStale()) return;
+        const current = lineEditorRef.current;
+        const applyResult = () => {
+          const next = { ...current, line: result.nextText, cursor: result.nextCursor };
+          lineEditorRef.current = next;
+          term.write(redrawToText(promptTextRef.current, next, term.cols, current));
+        };
+
+        if (result.kind === "none") {
+          completionSessionRef.current = null;
+          term.write("\a");
+          return;
+        }
+        if (result.kind === "completed") {
+          completionSessionRef.current = null;
+          applyResult();
+          return;
+        }
+        // Ambiguous: complete the shared prefix if there is any to add…
+        if (result.advanced) {
+          completionSessionRef.current = {
+            tokenStart: context.tokenStart,
+            directory: context.directory,
+            candidates: result.matches,
+            stage: "new",
+          };
+          applyResult();
+          return;
+        }
+        // …otherwise beep once, then list the candidates on the next Tab.
+        const activeSession = completionSessionRef.current;
+        if (activeSession?.stage === "listed") {
+          term.write("\a");
+          return;
+        }
+        if (activeSession?.stage === "beeped") {
+          activeSession.stage = "listed";
+          writeBelowCurrentLine(
+            `\x1b[90m${formatPathCompletionCandidates(result.matches)}\x1b[0m`
+          );
+          return;
+        }
+        completionSessionRef.current = {
+          tokenStart: context.tokenStart,
+          directory: context.directory,
+          candidates: result.matches,
+          stage: "beeped",
+        };
+        term.write("\a");
+      };
+
       const handleTermData = (data: string) => {
         // A failed connection is not a shell: keys are dropped, so nothing gets
         // echoed under the error message (`ubuntu@host:~$ sudo su`). While the shell
@@ -2331,6 +2549,17 @@ export function SshTerminalSession({
 
         let renderedEditor = editorState;
         for (const action of actions) {
+          if (action.kind === "complete") {
+            void completeServerlessLine(action.state);
+            continue;
+          }
+          // Any other key ends the current completion run: a listing still in
+          // flight belongs to a line the user has already moved on from.
+          completionSessionRef.current = null;
+          completionRequestRef.current += 1;
+          if (action.kind === "submit" || action.kind === "interrupt" || action.kind === "eof") {
+            completionListCacheRef.current.clear();
+          }
           if (action.kind === "redraw") {
             // The prompt text is what the editor must erase back to; it is stable
             // for the life of a line (root mode changes it only between lines).

@@ -146,6 +146,16 @@ assert.ok(ctrlL.actions.includes("clear-screen"), "Ctrl+L clears the screen");
 assert.ok(feed([], ["\x04"]).actions.includes("eof"), "Ctrl+D on an empty line is EOF");
 assert.ok(!feed([], ["x", "\x04"]).actions.includes("eof"), "Ctrl+D with text does not close the shell");
 
+// ---- Tab asks for completion instead of typing a literal tab -------------------
+// The serverless shell has no remote readline, so the component lists the
+// folder on the host and completes the word (see path-completion.ts).
+const tabbed = feed([], ["cd /home/ubuntu/Do", "\t"]);
+assert.deepEqual(tabbed.actions.filter((a) => a === "complete").length, 1, "Tab emits one complete action");
+assert.equal(tabbed.state.line, "cd /home/ubuntu/Do", "Tab alone does not change the line; the async completion does");
+assert.ok(!tabbed.state.line.includes("\t"), "no literal tab lands in the command");
+assert.equal(feed([], ["\t"]).actions.filter((a) => a === "complete").length, 1, "Tab on an empty line completes the current folder");
+assert.equal(feed([], ["cd ", "\t"]).state.line, "cd ", "Tab after a space still completes (the folder is fetched asynchronously)");
+
 // ---- escape sequences must never become text -----------------------------------
 // This is the exact class of bug behind "[B[B[A: not found".
 for (const sequence of ["\x1b[Z", "\x1b[5~", "\x1b[6~", "\x1b[1;2A", "\x1bOP", "\x1b[11~", "\x1b[2J"]) {
@@ -255,6 +265,7 @@ assert.ok(tall.endsWith("\r"), "the cursor ends at column 0 of the first row");
 const session = readFileSync(resolve(process.cwd(), "src/components/SshTerminalSession.tsx"), "utf8");
 assert.match(session, /from "@\/lib\/client\/line-editor"/, "the terminal imports the line editor");
 assert.match(session, /applyLineInput\(/, "input goes through applyLineInput");
+assert.match(session, /action\.kind === "complete"/, "Tab completion is handled in the terminal");
 assert.match(session, /redrawToText\(/, "redraws come from redrawToText");
 assert.match(session, /choosePromptParts\(/, "the prompt is fitted to the pane width");
 assert.match(session, /clearPromptRegion\(/, "a wrapped prompt is repainted after a resize");

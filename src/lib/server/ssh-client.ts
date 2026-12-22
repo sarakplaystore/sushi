@@ -640,12 +640,31 @@ export async function sftpListDirectory(
           uid: item.attrs.uid ?? 0,
           gid: item.attrs.gid ?? 0,
         };
-      })
-      .sort((a, b) => {
-        if (a.type === "directory" && b.type !== "directory") return -1;
-        if (a.type !== "directory" && b.type === "directory") return 1;
-        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
       });
+
+    // Tell the browser what each symlink points at, so a link to a folder can
+    // complete (and be recognised) as a folder. Batched so a link-heavy
+    // directory (/usr/local/bin) stays one quick round of stat calls; a broken
+    // or looping link simply keeps no targetType.
+    for (let i = 0; i < entries.length; i += 32) {
+      await Promise.all(
+        entries.slice(i, i + 32).map(async (entry) => {
+          if (entry.type !== "symlink") return;
+          try {
+            const target = await sftpStat(sftp, entry.path);
+            entry.targetType = formatPermissions(target.mode).type;
+          } catch {
+            // Broken/looping link: leave targetType unset.
+          }
+        })
+      );
+    }
+
+    entries.sort((a, b) => {
+      if (a.type === "directory" && b.type !== "directory") return -1;
+      if (a.type !== "directory" && b.type === "directory") return 1;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
 
     return {
       cwd: resolvedPath,

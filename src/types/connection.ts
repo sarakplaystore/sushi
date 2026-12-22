@@ -106,6 +106,8 @@ export interface SftpEntry {
   name: string;
   path: string;
   type: "file" | "directory" | "symlink";
+  /** For symlinks: what the link points at (absent when it cannot be stat'ed). */
+  targetType?: "file" | "directory" | "symlink";
   size: number;
   mode: number;
   permissions: string;

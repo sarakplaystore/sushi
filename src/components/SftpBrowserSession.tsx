@@ -45,6 +45,15 @@ import {
   toggleSelectAll as toggleAllVisibleSelection,
   toggleSelection,
 } from "@/lib/client/sftp-selection";
+import {
+  completePath,
+  formatPathCompletionCandidates,
+  getPathCompletionContext,
+  normalizePosixPath,
+  pathCompletionCandidatesFromSftpEntries,
+  resolvePathCompletionDirectory,
+  type PathCompletionCandidate,
+} from "@/lib/client/path-completion";
 
 interface SftpBrowserSessionProps {
   profile: HostProfile;
@@ -152,6 +161,19 @@ export function SftpBrowserSession({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; msg: string } | null>(null);
+  /**
+   * Tab completion in the path bar: the hint line under the input, and the
+   * listings already fetched this session (the current folder's rows are
+   * cached too, so completing inside it needs no extra round trip).
+   */
+  const [pathCompletionHint, setPathCompletionHint] = useState<string | null>(null);
+  const pathCompletionCacheRef = useRef(new Map<string, SftpEntry[]>());
+  const pathCompletionSessionRef = useRef<{
+    tokenStart: number;
+    directory: string;
+    candidates: PathCompletionCandidate[];
+  } | null>(null);
+  const pathCompletionRequestRef = useRef(0);
 
   const [showHidden, setShowHidden] = useState(true);
   const [filterText, setFilterText] = useState("");
@@ -293,6 +315,7 @@ export function SftpBrowserSession({
         setCwd(data.cwd);
         setPathInput(data.cwd);
         setEntries(nextEntries);
+        pathCompletionCacheRef.current.set(data.cwd, nextEntries);
         // Keep the selection across a refresh or rename of the same directory, but
         // never keep a path that no longer exists. Navigating to another directory
         // starts clean: keeping paths from the old folder is what made the header
@@ -336,6 +359,134 @@ export function SftpBrowserSession({
     parts.pop();
     const parent = "/" + parts.join("/");
     void loadDirectory(parent);
+  };
+
+  /**
+   * Fetches one folder's entries for path completion without navigating: the
+   * listing the user is looking at is cached, and a sibling folder typed into
+   * the path bar is listed (and cached) on its own. Same credentials — root
+   * mode included — as the folder list itself.
+   */
+  const fetchPathCompletionEntries = async (
+    listPath: string,
+    cacheKey: string
+  ): Promise<SftpEntry[]> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch("/api/sftp/list", {
+        method: "POST",
+        headers: getAuthHeaders(gatewaySettings),
+        signal: controller.signal,
+        body: JSON.stringify({ credentials: credentialsPayload, path: listPath }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Failed to list ${listPath}`);
+      }
+      const list: SftpEntry[] = data.entries || [];
+      if (typeof data.cwd === "string" && data.cwd) {
+        pathCompletionCacheRef.current.set(data.cwd, list);
+      }
+      pathCompletionCacheRef.current.set(cacheKey, list);
+      return list;
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError") {
+        throw new Error("Timed out listing that folder.");
+      }
+      throw err instanceof Error ? err : new Error("Could not list that folder.");
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  /**
+   * One Tab in the path bar: complete the folder name being typed against the
+   * folder it lives in. A unique folder is finished with `/`; several offer
+   * their shared prefix and list the rest under the input. Typing anything
+   * while a listing is in flight cancels the answer (see the request counter).
+   */
+  const completePathInput = async (input: HTMLInputElement) => {
+    const requestId = (pathCompletionRequestRef.current += 1);
+    const value = input.value;
+    const cursor = input.selectionStart ?? value.length;
+    const isStale = () =>
+      !input.isConnected ||
+      requestId !== pathCompletionRequestRef.current ||
+      input.value !== value ||
+      (input.selectionStart ?? value.length) !== cursor;
+
+    const context = getPathCompletionContext(value, cursor, { wholePath: true });
+    const session = pathCompletionSessionRef.current;
+    const reusable =
+      session !== null &&
+      session.tokenStart === context.tokenStart &&
+      session.directory === context.directory &&
+      session.candidates.some((candidate) => candidate.name.startsWith(context.base));
+
+    let result;
+    if (reusable) {
+      result = completePath(value, cursor, session.candidates, {
+        directoriesOnly: true,
+        wholePath: true,
+        includeHidden: showHidden,
+      });
+    } else {
+      pathCompletionSessionRef.current = null;
+      const listPath = resolvePathCompletionDirectory(context.directory, cwd);
+      const cacheKey = normalizePosixPath(listPath);
+      let listEntries = pathCompletionCacheRef.current.get(cacheKey);
+      if (!listEntries && normalizePosixPath(cwd) === cacheKey) {
+        listEntries = pathCompletionCacheRef.current.get(cwd) || (entries.length > 0 ? entries : undefined);
+      }
+      if (!listEntries) {
+        try {
+          listEntries = await fetchPathCompletionEntries(listPath, cacheKey);
+        } catch (err) {
+          if (isStale()) return;
+          pathCompletionSessionRef.current = null;
+          setPathCompletionHint(
+            `Could not list that folder: ${err instanceof Error ? err.message : "unknown error."}`
+          );
+          return;
+        }
+      }
+      if (isStale()) return;
+      result = completePath(
+        value,
+        cursor,
+        pathCompletionCandidatesFromSftpEntries(listEntries),
+        { directoriesOnly: true, wholePath: true, includeHidden: showHidden }
+      );
+    }
+
+    if (isStale()) return;
+    if (result.kind === "none") {
+      pathCompletionSessionRef.current = null;
+      setPathCompletionHint(
+        context.base ? `No folder matches “${context.base}”.` : "There are no folders to complete here."
+      );
+      return;
+    }
+    if (result.nextText !== value) {
+      setPathInput(result.nextText);
+      requestAnimationFrame(() => {
+        if (!input.isConnected) return;
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(result.nextCursor, result.nextCursor);
+      });
+    }
+    if (result.kind === "completed") {
+      pathCompletionSessionRef.current = null;
+      setPathCompletionHint(null);
+      return;
+    }
+    pathCompletionSessionRef.current = {
+      tokenStart: context.tokenStart,
+      directory: context.directory,
+      candidates: result.matches,
+    };
+    setPathCompletionHint(`Multiple folders: ${formatPathCompletionCandidates(result.matches)}`);
   };
 
   const openRemoteFileEditor = async (entry: SftpEntry) => {
@@ -896,28 +1047,64 @@ export function SftpBrowserSession({
             </button>
 
             {editingPath ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  setEditingPath(false);
-                  void loadDirectory(pathInput.trim() || "/");
-                }}
-                className="flex flex-1 items-center"
-              >
-                <input
-                  type="text"
-                  value={pathInput}
-                  onChange={(e) => setPathInput(e.target.value)}
-                  onBlur={() => { setEditingPath(false); setPathInput(cwd); }}
-                  onFocus={(e) => e.currentTarget.select()}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") { setPathInput(cwd); setEditingPath(false); }
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    pathCompletionRequestRef.current += 1;
+                    pathCompletionSessionRef.current = null;
+                    setPathCompletionHint(null);
+                    setEditingPath(false);
+                    void loadDirectory(pathInput.trim() || "/");
                   }}
-                  aria-label="Remote directory path"
-                  autoFocus
-                  className="font-mono-code w-full rounded-lg border border-sky-500/50 bg-[#090b10] px-3 py-1 text-xs text-white outline-none"
-                />
-              </form>
+                  className="flex w-full items-center"
+                >
+                  <input
+                    type="text"
+                    value={pathInput}
+                    onChange={(e) => {
+                      // Typing ends any completion run: answers computed for the
+                      // old text must never land in the new one.
+                      pathCompletionRequestRef.current += 1;
+                      pathCompletionSessionRef.current = null;
+                      setPathCompletionHint(null);
+                      setPathInput(e.target.value);
+                    }}
+                    onBlur={() => {
+                      pathCompletionRequestRef.current += 1;
+                      pathCompletionSessionRef.current = null;
+                      setPathCompletionHint(null);
+                      setEditingPath(false);
+                      setPathInput(cwd);
+                    }}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Tab") {
+                        e.preventDefault();
+                        void completePathInput(e.currentTarget);
+                      } else if (e.key === "Escape") {
+                        pathCompletionSessionRef.current = null;
+                        setPathCompletionHint(null);
+                        setPathInput(cwd);
+                        setEditingPath(false);
+                      }
+                    }}
+                    aria-label="Remote directory path"
+                    title="Type a folder path — press Tab to complete a folder name"
+                    autoFocus
+                    className="font-mono-code w-full rounded-lg border border-sky-500/50 bg-[#090b10] px-3 py-1 text-xs text-white outline-none"
+                  />
+                </form>
+                {pathCompletionHint && (
+                  <div
+                    aria-live="polite"
+                    className="break-all text-[11px] leading-snug text-sky-200"
+                    title={pathCompletionHint}
+                  >
+                    {pathCompletionHint}
+                  </div>
+                )}
+              </div>
             ) : (
               <div
                 onClick={() => setEditingPath(true)}

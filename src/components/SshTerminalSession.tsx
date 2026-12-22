@@ -3449,7 +3449,11 @@ export function SshTerminalSession({
             <span className="hidden sm:inline">Check status</span>
           </button>
 
-          <RunningTasksButton profile={profile} gatewaySettings={gatewaySettings} />
+          {/* A terminal that fell back to serverless runs on this site: do not wait for its gateway again. */}
+          <RunningTasksButton
+            profile={profile}
+            gatewaySettings={transportMode === "serverless" ? { ...gatewaySettings, gatewayUrl: "" } : gatewaySettings}
+          />
 
           {/* Reconnect */}
           <button

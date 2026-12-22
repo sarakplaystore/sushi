@@ -5,6 +5,28 @@ import { Activity, Loader2, RotateCw, X } from "lucide-react";
 import type { ConnectionCredentials, HostTask } from "@/types/connection";
 import { getAuthHeaders, resolveGatewayHttpBase, type GatewaySettings } from "@/lib/client/gateway";
 
+/**
+ * One server's answer. Status 0 means the browser got none: fetch then only says "Load failed" or
+ * "Failed to fetch", whether the server is offline, blocks this origin or fails the CORS preflight.
+ */
+async function requestTasks(base: string, init: RequestInit, cancelled: AbortSignal) {
+  const request = new AbortController();
+  const abort = () => request.abort();
+  const timer = setTimeout(abort, 20000);
+  cancelled.addEventListener("abort", abort);
+  try {
+    const res = await fetch(`${base}/api/ssh/tasks`, { ...init, signal: request.signal });
+    const data = (await res.json().catch(() => ({}))) as { tasks?: HostTask[]; error?: string };
+    if (request.signal.aborted) return { status: 0, timedOut: true };
+    return { status: res.status, tasks: res.ok ? data.tasks : undefined, error: data.error };
+  } catch {
+    return { status: 0, timedOut: request.signal.aborted };
+  } finally {
+    clearTimeout(timer);
+    cancelled.removeEventListener("abort", abort);
+  }
+}
+
 /** Toolbar button that lists the processes running on this session's host. */
 export function RunningTasksButton({ profile, gatewaySettings }: {
   profile: ConnectionCredentials;
@@ -22,35 +44,40 @@ export function RunningTasksButton({ profile, gatewaySettings }: {
     requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
-    const timer = setTimeout(() => controller.abort(), 20000);
     setLoading(true);
     setError("");
-    try {
-      const apiBase = resolveGatewayHttpBase(gatewaySettings.gatewayUrl);
-      const { host, port, username, authMethod, password, privateKey, passphrase } = profile;
-      const res = await fetch(`${apiBase}/api/ssh/tasks`, {
-        method: "POST",
-        headers: getAuthHeaders(gatewaySettings),
-        signal: controller.signal,
-        body: JSON.stringify({
-          credentials: { host, port, username, authMethod, password, privateKey, passphrase },
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { tasks?: HostTask[]; error?: string };
-      if (!res.ok || !data.tasks) {
-        throw new Error(
-          data.error ||
-            (res.status === 404 && apiBase ? "Update the attached gateway to list tasks." : `HTTP ${res.status}`)
-        );
-      }
-      if (requestRef.current === controller) setTasks(data.tasks);
-    } catch (err) {
-      if (requestRef.current !== controller) return;
-      setError(controller.signal.aborted ? "The host took too long to answer." : (err as Error).message);
-    } finally {
-      clearTimeout(timer);
-      if (requestRef.current === controller) setLoading(false);
+    const apiBase = resolveGatewayHttpBase(gatewaySettings.gatewayUrl);
+    const { host, port, username, authMethod, password, privateKey, passphrase } = profile;
+    const init = {
+      method: "POST",
+      headers: getAuthHeaders(gatewaySettings),
+      body: JSON.stringify({
+        credentials: { host, port, username, authMethod, password, privateKey, passphrase },
+      }),
+    };
+    // The gateway may be the only machine that can reach the host, so it goes first. If it gives no
+    // answer or predates this route, list from this site instead, with a time limit of its own.
+    let answer = await requestTasks(apiBase, init, controller.signal);
+    let gatewayProblem = "";
+    if (controller.signal.aborted) return;
+    if (apiBase && (answer.status === 0 || answer.status === 404)) {
+      gatewayProblem =
+        answer.status === 404 ? "Update the attached gateway to list tasks."
+        : answer.timedOut ? "The attached gateway took too long to answer."
+        : "The attached gateway did not answer: it may be offline, out of date or blocking this site (ALLOWED_ORIGIN).";
+      answer = await requestTasks("", init, controller.signal);
+      if (controller.signal.aborted) return;
     }
+    setLoading(false);
+    if (answer.tasks) {
+      setTasks(answer.tasks);
+      return;
+    }
+    const reason =
+      answer.timedOut ? "The host took too long to answer."
+      : answer.status === 0 ? "Could not reach Sushi. Check your connection and try again."
+      : answer.error || `HTTP ${answer.status}`;
+    setError(gatewayProblem ? `${gatewayProblem} This site could not list them either: ${reason}` : reason);
   }, [gatewaySettings, profile]);
 
   const close = useCallback(() => {

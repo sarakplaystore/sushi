@@ -150,6 +150,58 @@ async function main() {
     "a gateway list in reply to stop falls back to this site",
   );
 
+  // ---- strict protection: core system tasks are locked, never terminable -----
+  // Rows arrive without any critical flag (an older gateway), so this also
+  // proves the dialog itself classifies and refuses them.
+  const protectedListing: Answer = () => Response.json({ ok: true, tasks: [
+    { pid: 99, name: "sshd", command: "sshd: ubuntu [priv]", user: "root", cpu: 2, memory: 0.9, elapsed: "00:01", system: false },
+    { pid: 100, name: "dockerd", command: "/usr/bin/dockerd --group docker", user: "root", cpu: 0.2, memory: 3.7, elapsed: "3-13:38:58", system: false },
+    { pid: 42, name: "server.js", command: "node server.js", user: "ubuntu", cpu: 1, memory: 2, elapsed: "01:00", system: false },
+  ] });
+  async function protectedFlow() {
+    const asked: string[] = [];
+    limit = 1;
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body ?? "{}")) as { action?: string };
+      asked.push(String(url) + (body.action ? `:${body.action}` : ""));
+      assert.notEqual(body.action, "stop", "a protected task is never sent to the host as a stop request");
+      return protectedListing(init.signal!);
+    }) as typeof fetch;
+    const container = document.getElementById("root")!;
+    const root = createRoot(container);
+    await act(async () => root.render(<RunningTasksButton profile={profile} gatewaySettings={{ gatewayUrl: gateway, gatewayToken: "token" }} />));
+    const flush = () => act(async () => { await new Promise((resolve) => realSetTimeout(resolve, 30)); });
+    const button = (label: string) =>
+      [...container.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === label);
+    const protectedButton = (name: string) =>
+      [...container.querySelectorAll("button")].find((b) => b.getAttribute("aria-label")?.includes(`Protected system task ${name}`));
+    await act(async () => container.querySelector("button")!.click());
+    await flush();
+    assert.equal(container.querySelectorAll("tbody tr").length, 3, "all three tasks listed");
+    assert.match(container.textContent || "", /Strict protection:/, "the strict warning banner is shown");
+    assert.equal(button("Terminate sshd (PID 99)"), undefined, "sshd has no Terminate button");
+    assert.equal(button("Terminate dockerd (PID 100)"), undefined, "dockerd has no Terminate button");
+    assert.ok(button("Terminate server.js (PID 42)"), "an ordinary task keeps its Terminate button");
+    assert.ok(protectedButton("sshd"), "sshd shows as Protected instead");
+    await act(async () => protectedButton("sshd")!.click());
+    await flush();
+    const shown = {
+      asked,
+      rows: container.querySelectorAll("tbody tr").length,
+      error: container.querySelector("[role='alert']")?.textContent ?? "",
+    };
+    await act(async () => root.unmount());
+    return shown;
+  }
+  const protectedShown = await protectedFlow();
+  assert.deepEqual(protectedShown.asked, [GATEWAY], "only the listing was requested — no stop call at all");
+  assert.match(
+    protectedShown.error,
+    /Refused: sshd \(PID 99\) is a protected system task\. Terminating SSH can sever this session and lock you out/,
+    "clicking Protected tells the user strictly why",
+  );
+  assert.equal(protectedShown.rows, 3, "nothing was terminated");
+
   dom.window.close();
   console.log("Running tasks gateway fallback tests passed.");
 }

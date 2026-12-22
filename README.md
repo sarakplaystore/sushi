@@ -1273,14 +1273,20 @@ ways past a question — including the old curses installers (`Configuring light
    seconds; both switch to (1) without an error in the terminal.
 4. **Non-interactive flags** — the safest habit: `apt install -y`, `apt-get -y`, `ssh-keygen -N ''`,
    `DEBIAN_FRONTEND=noninteractive`, `debconf-set-selections`.
-5. **No timeout** (terminal header toggle, serverless shell): the command ignores SIGHUP, so if the
-   internet drops mid-install the command **keeps running on the host** instead of being killed with
-   the request; prompts like `确认是否继续?[y/n]:` wait forever (no automatic Ctrl-D), the whole
-   session is also written to a log file (`/tmp/.sushi-run-….log`, announced in the terminal when the
-   command starts), and the keystroke FIFO stays open for a day. After reconnecting, a
-   *still running on host* chip appears in the header with **y⏎ / ⏎ / ^C** buttons that deliver keys
-   to that command through `/api/ssh/exec/keys`, and the output log can be read via SFTP or
-   `cat /tmp/.sushi-run-….log`. Stop always sends a real Ctrl+C through the FIFO.
+5. **No timeout** (terminal header toggle, serverless shell): the command starts in a session of its
+   own, detached from the terminal of the request that launched it, and writes its output to a log
+   file (`/tmp/.sushi-run-….log`) that the request merely follows. So neither an internet drop nor
+   the platform's time limit for one request (5 minutes on Vercel) ends a long install: the terminal
+   carries on reading the log where it stopped, and when the command is over it shows its real exit
+   code — or that it was stopped before it finished. `sudo` itself stays on the SSH terminal so its
+   password prompt can be answered; only what it starts is detached. Prompts like
+   `确认是否继续?[y/n]:` wait while the command runs (no automatic Ctrl-D), and the keystroke FIFO
+   stays open for as long as it runs. After reconnecting, a *still running on host* chip appears in
+   the header with **y⏎ / ⏎ / ^C** buttons that deliver keys to that command through
+   `/api/ssh/exec/keys`, and the output log can be read via SFTP or `cat /tmp/.sushi-run-….log`.
+   Stop always sends a real Ctrl+C through the FIFO. Two cases cannot be detached and run on the SSH
+   terminal instead: hosts without `script(1)`, `setsid` or `mkfifo`, and `sudo -u <someone else> …`
+   (that user cannot read the login user's FIFO).
 
 **Closing the tab no longer loses the command.** With **No timeout** on, Sushi remembers the run
 (host, command line, working directory, keystroke FIFO and log path) in this browser, so:
@@ -1296,11 +1302,15 @@ ways past a question — including the old curses installers (`Configuring light
 - **Recently Connected** sits at the top of the home screen (the dashboard on desktop, the host list
   on a phone) and lists hosts from this browser only — an ad-hoc connection is marked *ad-hoc*,
   saved hosts open from the vault with fresh credentials — plus every run that outlived its tab,
-  with *running · 4m 12s* or *finished · exit 2*, so you can go back to it later.
+  with *running · 4m 12s*, *finished · exit 2* or *ended · exit code unknown* (stopped before it
+  finished), so you can go back to it later.
 - Only non-secret session data is kept in `localStorage` (no passwords, keys or passphrases); runs
   older than a week are pruned, and removing a run from the list never stops anything on the host.
 - `POST /api/ssh/exec/run` answers *is it still running?* in one round trip (`test -p` on the FIFO,
-  `tail -c` of the log, max 256 KiB, both paths validated against the exact `/tmp/.sushi-…` shapes).
+  and the log's tail — or what follows a given byte, so a terminal can carry on reading without a
+  gap — at most 256 KiB per reply, both paths validated against the exact `/tmp/.sushi-…` shapes).
+  A finished run's exit code is read from the marker at the end of its log; a log without one means
+  the run was stopped before it finished.
   These run cards are for serverless commands. A WebSocket PTY uses the separate private
   **Hold** and **Saved WebSocket terminals** mechanism described above.
 

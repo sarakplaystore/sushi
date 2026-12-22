@@ -460,7 +460,7 @@ export interface RunSshCommandOptions {
 export async function runSshCommand(
   creds: ConnectionCredentials,
   options: RunSshCommandOptions
-): Promise<{ output: string; exitCode: number | null }> {
+): Promise<{ output: string; bytes: Buffer; exitCode: number | null }> {
   const acquired = await acquireSsh(creds, {
     timeoutMs: options.timeoutMs,
     exclusive: Boolean(options.exclusive),
@@ -470,14 +470,15 @@ export async function runSshCommand(
     timeoutMs: options.timeoutMs,
   });
   return new Promise((resolve, reject) => {
-    let output = "";
+    const chunks: Buffer[] = [];
     let settled = false;
     const finish = (exitCode: number | null) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       lease.release();
-      resolve({ output, exitCode });
+      const bytes = Buffer.concat(chunks);
+      resolve({ output: bytes.toString("utf8"), bytes, exitCode });
     };
     const fail = (err: Error) => {
       if (settled) return;
@@ -500,12 +501,8 @@ export async function runSshCommand(
       : null;
     timer?.unref?.();
 
-    channel.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-    });
-    channel.stderr.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-    });
+    channel.on("data", (chunk: Buffer) => chunks.push(chunk));
+    channel.stderr.on("data", (chunk: Buffer) => chunks.push(chunk));
     channel.on("close", (code: number | null) => finish(code ?? 0));
     channel.on("error", (err: Error) => fail(err));
   });

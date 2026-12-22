@@ -8,6 +8,8 @@ import os
 import pty
 import select
 import shlex
+import shutil
+import signal
 import subprocess
 import tempfile
 import termios
@@ -74,7 +76,8 @@ if [ "${TEST_CURL_RESPONSE+x}" ]; then printf '%s' "$TEST_CURL_RESPONSE"
 else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         self.fake("sleep", "exit 0")
         self.fake("systemctl", 'printf "systemctl %s\\n" "$*" >> "$TEST_LOG"')
-        self.fake("tee", 'cat > "$TEST_UNIT"')
+        # Captures root-owned config writes; the installer log uses the real tee.
+        self.fake("tee", 'case "$*" in *installer.log) exec %s "$@" ;; esac\ncat > "$TEST_UNIT"' % shlex.quote(shutil.which("tee")))
         self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                     "TEST_LOG": str(self.log), "TEST_UNIT": str(self.unit)}
         self.env.pop("PORT", None)
@@ -95,7 +98,7 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
     PROMPT_PATTERNS = (b"Uninstall Sushi while preserving data? [y/N]:", b"Reinstall Sushi while preserving data? [y/N]:", b"Web UI port [", b"Install method [",
                        b"Domain for HTTPS (optional, Enter to skip):",
                        b"Continue and potentially restart it? [y/N]:",
-                       b"Fall back to building from source (--build) instead? [y/N]:")
+                       b"Uninstall Sushi and reinstall it with another method? [y/N]:")
 
     @staticmethod
     def answer_new_prompts(master, output, answers, sent):
@@ -110,7 +113,7 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
             sent += 1
         return sent
 
-    def run_piped_tty(self, answers, *args, env=None):
+    def run_piped_tty(self, answers, *args, env=None, hang_up_at=None):
         master, slave = pty.openpty()
         cmd = f"cat {shlex.quote(str(SCRIPT))} | bash -s -- --dir {shlex.quote(str(self.target))} " + " ".join(map(shlex.quote, args))
         def setup():
@@ -135,14 +138,20 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
                         break
                     output += chunk
                     sent = self.answer_new_prompts(master, output, answers, sent)
+                    if hang_up_at and hang_up_at in output:
+                        break
                 if proc.poll() is not None and not readable:
                     break
-            proc.wait(timeout=3)
+            if hang_up_at:
+                os.close(master)
+                master = None
+            proc.wait(timeout=15 if hang_up_at else 3)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-            os.close(master)
+            if master is not None:
+                os.close(master)
         return proc.returncode, output.decode(errors="replace")
 
     def test_piped_interactive_prompt_validates_and_persists_port(self):
@@ -574,11 +583,11 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("git pull --ff-only", self.log.read_text())
 
-    def test_duplicate_install_fallback_to_build_with_dirty_checkout(self):
+    def test_duplicate_install_switches_to_build_with_dirty_checkout(self):
         # The reported screenshot: saved port 1112, prebuilt detected, only
-        # Compose v1 available, user accepts the --build fallback, then the
-        # dirty checkout killed the install. It must now complete with the
-        # build, keeping the saved port and secret, without pulling.
+        # Compose v1 available, user reinstalls from source, then the dirty
+        # checkout killed the install. It must complete with the build,
+        # keeping the saved port and secret, without pulling.
         env_file = self.target / ".env"
         original = "PORT=1112\nSUSHI_AUTH_SECRET=keep\n"
         env_file.write_text(original)
@@ -590,17 +599,268 @@ case "$*" in
 esac''')
         self.fake("docker-compose", 'printf "v1 PORT=%s %s\\n" "${PORT-}" "$*" >> "$TEST_LOG"')
         code, output = self.run_piped_tty(
-            ["y"], env={**self.env, "TEST_NO_V2": "1"})
+            ["y", "2"], env={**self.env, "TEST_NO_V2": "1"})
         self.assertEqual(code, 0, output)
-        self.assertIn("Fall back to building from source (--build) instead?", output)
+        self.assertIn("Uninstall Sushi and reinstall it with another method?", output)
         self.assertIn("using the local copy without pulling", output)
         self.assertIn("M docker-compose.yml", output)
         self.assertIn("http://<your-vps-ip>:1112", output)
         log = self.log.read_text()
         self.assertNotIn("git pull", log)
-        self.assertIn("v1 PORT=1112 up -d --build --force-recreate", log)
+        self.assertLess(log.index("v1 PORT=1112 build"), log.index("v1 PORT=1112 rm -sf"))
+        self.assertLess(log.index("v1 PORT=1112 rm -sf"), log.index("v1 PORT=1112 up -d"))
         self.assertEqual([x for x in env_file.read_text().splitlines() if x.startswith("PORT=")], ["PORT=1112"])
         self.assertIn("SUSHI_AUTH_SECRET=keep", env_file.read_text())
+
+    def compose_v1_host(self, containers="", image="ghcr.io/sarakplaystore/sushi:latest"):
+        """A machine with only Compose v1. `containers` is "named" or "renamed"
+        (left over from a failed v1 recreate) when this directory has some."""
+        (self.target / ".env").write_text("PORT=1112\nSUSHI_AUTH_SECRET=keep\n")
+        self.volume = self.root / "volume"
+        self.fake("docker", '''printf "docker %s\\n" "$*" >> "$TEST_LOG"
+case "$1" in
+  compose) exit 1 ;;
+  rm) /bin/sleep "${TEST_RM_DELAY:-0}" ;;
+  ps) if [ "$TEST_CONTAINERS" = renamed ]; then
+    case "$*" in *service=sushi*) echo sushi-id ;; *service=guacd*) echo guacd-id ;; esac
+  fi ;;
+  inspect)
+    [ -n "$TEST_CONTAINERS" ] || exit 1
+    case "$4" in sushi|sushi-guacd) [ "$TEST_CONTAINERS" = named ] || exit 1 ;; esac
+    case "$4" in
+      sushi|sushi-id) id=sushi-id; service=sushi ;;
+      *) id=guacd-id; service=guacd ;;
+    esac
+    case "$3" in
+      *Mounts*) [ ! -d "$TEST_VOLUME" ] || echo "$TEST_VOLUME" ;;
+      *Id*) echo "$id" ;;
+      *working_dir*) echo "$TEST_OWNER_DIR" ;;
+      *compose.service*) echo "$service" ;;
+      *compose.project*) echo sushi ;;
+      *Config.Image*) echo "$TEST_IMAGE" ;;
+    esac ;;
+  volume) [ "$5" != "$TEST_VOLUME_NAME" ] || [ ! -d "$TEST_VOLUME" ] || echo "$TEST_VOLUME" ;;
+esac''')
+        self.fake("docker-compose", 'printf "v1 PORT=%s %s\\n" "${PORT-}" "$*" >> "$TEST_LOG"')
+        self.fake("npm", 'printf "npm %s\\n" "$*" >> "$TEST_LOG"')
+        self.fake("chown", 'printf "chown %s\\n" "$*" >> "$TEST_LOG"')
+        self.env.update(TEST_CONTAINERS=containers, TEST_IMAGE=image,
+                        TEST_OWNER_DIR=str(self.target), TEST_VOLUME=str(self.volume),
+                        TEST_VOLUME_NAME="sushi_sushi-data")
+
+    def account(self, directory, text):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "auth.json").write_text(text)
+
+    def recorded_method(self):
+        return (self.target / ".sushi" / "install-method").read_text().strip()
+
+    def test_compose_v1_reinstall_declined_changes_nothing(self):
+        self.compose_v1_host("named")
+        code, output = self.run_piped_tty(["n"])
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("Nothing was changed", output)
+        self.assertIn("docker-compose-plugin", output)
+        log = self.log.read_text()
+        for command in ("docker rm", " build", " up ", " rm -sf", "npm "):
+            self.assertNotIn(command, log)
+        self.assertEqual((self.target / ".env").read_text(), "PORT=1112\nSUSHI_AUTH_SECRET=keep\n")
+
+    def test_compose_v1_reinstall_as_node_uninstalls_docker_and_keeps_the_account(self):
+        for containers in ("named", "renamed"):
+            with self.subTest(containers=containers):
+                self.compose_v1_host(containers)
+                if containers == "renamed":  # only the container knows the volume
+                    self.env["TEST_VOLUME_NAME"] = "another-project_sushi-data"
+                self.account(self.volume, "docker account")
+                self.log.write_text("")
+                (self.target / ".sushi" / "install-method").unlink(missing_ok=True)
+                (self.target / "sushi.pid").unlink(missing_ok=True)
+                code, output = self.run_piped_tty(["y", "3"])
+                self.assertEqual(code, 0, output)
+                self.assertIn("Uninstalled the Docker version", output)
+                self.assertIn("Sushi is up!", output)
+                log = self.log.read_text()
+                # The old version keeps running until the new build is ready.
+                self.assertLess(log.index("npm run build"), log.index("docker rm -f sushi-id guacd-id"))
+                self.assertLess(log.index("docker rm -f"), log.index("127.0.0.1:1112/api"))
+                self.assertNotIn(" up ", log)
+                self.assertEqual((self.target / "data" / "auth.json").read_text(), "docker account")
+                self.assertEqual((self.volume / "auth.json").read_text(), "docker account")
+                self.assertEqual(self.recorded_method(), "node")
+
+        # The next plain rerun follows the record: no Compose question again.
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("mode:        node", result.stdout)
+        self.assertNotIn("Compose v1 is available", result.stdout)
+
+    def fake_rust(self, exit_code=0):
+        (self.target / "install.rs").write_text("fn main() {}\n")
+        self.fake("rustc", '''[ "$1" != --version ] || { echo "rustc 1.99.0"; exit 0; }
+while [ $# -gt 0 ]; do [ "$1" != -o ] || out="$2"; shift; done
+printf '#!/bin/sh\\necho "rust-installer $*" >> "$TEST_LOG"\\nexit %s\\n' "$TEST_RUST_EXIT" > "$out"
+chmod +x "$out"''')
+        self.env["TEST_RUST_EXIT"] = str(exit_code)
+
+    def test_compose_v1_reinstall_as_rust_builds_before_uninstalling(self):
+        self.compose_v1_host("named")
+        self.account(self.volume, "docker account")
+        self.fake_rust()
+        # A modified checkout must not stop the reinstall after the uninstall.
+        (self.target / ".git").mkdir()
+        self.fake("git", 'case "$*" in *branch*) echo main ;; *status*) echo " M docker-compose.yml" ;; esac')
+        code, output = self.run_piped_tty(["y", "rust"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Sushi is up!", output)
+        self.assertIn("kill $(cat", output)
+        log = self.log.read_text()
+        steps = ["rust-installer", "docker rm -f sushi-id guacd-id", "127.0.0.1:1112/api"]
+        self.assertEqual(sorted(steps, key=log.index), steps)
+        self.assertIn("--port 1112 --no-start", log)
+        self.assertNotIn("--upgrade", log)
+        self.assertIn("npm start", log)
+        self.assertEqual((self.target / "data" / "auth.json").read_text(), "docker account")
+        self.assertEqual(self.recorded_method(), "rust")
+
+    def test_compose_v1_reinstall_keeps_the_old_version_when_the_build_fails(self):
+        for answer in ("node", "rust", "build"):
+            with self.subTest(method=answer):
+                self.compose_v1_host("named")
+                self.account(self.volume, "docker account")
+                self.fake_rust(exit_code=1)
+                self.fake("npm", 'printf "npm %s\\n" "$*" >> "$TEST_LOG"; [ "$*" != "run build" ]')
+                self.fake("docker-compose", 'printf "v1 %s\\n" "$*" >> "$TEST_LOG"; case "$*" in build) exit 1 ;; esac')
+                self.log.write_text("")
+                code, output = self.run_piped_tty(["y", answer])
+                self.assertNotEqual(code, 0, output)
+                log = self.log.read_text()
+                for command in ("docker rm", " rm -sf", " up ", "npm start"):
+                    self.assertNotIn(command, log)
+                self.assertFalse((self.target / "data" / "auth.json").exists())
+
+    def test_compose_v1_reinstall_finishes_when_the_terminal_closes(self):
+        # A terminal opened through Sushi itself dies when Sushi is removed.
+        self.compose_v1_host("named")
+        self.account(self.volume, "docker account")
+        self.env["TEST_RM_DELAY"] = "1"
+        code, output = self.run_piped_tty(
+            ["y", "3"], hang_up_at=b"Continuing even if this terminal closes")
+        # The shell that owned the terminal died; the installer must carry on.
+        self.assertEqual(code, -signal.SIGHUP, output)
+        self.assertNotIn("Sushi is up!", output)
+        saved = self.target / ".sushi" / "installer.log"
+        deadline = time.monotonic() + 10
+        while "AS IS" not in saved.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn("Sushi is up!", saved.read_text())
+        self.assertIn("npm start", self.log.read_text())
+
+    def test_compose_v1_reinstall_from_node_to_build_stops_node_and_moves_the_account(self):
+        self.compose_v1_host()
+        self.account(self.target / "data", "node account")
+        self.account(self.volume, "older docker account")
+        (self.volume / "vault.enc.json").write_text("older vault")
+        (self.target / "data" / "vault.enc.json.lock").write_text("")
+        (self.target / "node_modules").mkdir()
+        # `npm start` leaves a small process tree; both processes must stop.
+        server = subprocess.Popen(["bash", "-c", "sleep 30 & echo $! > child.pid; wait"], cwd=self.target)
+        try:
+            (self.target / "sushi.pid").write_text(f"{server.pid}\n")
+            code, output = self.run_piped_tty(["y", "2"], "--prebuilt")
+            self.assertEqual(code, 0, output)
+            server.wait(timeout=5)
+            child = Path("/proc") / (self.target / "child.pid").read_text().strip() / "stat"
+            self.assertTrue(not child.exists() or child.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait()
+        log = self.log.read_text()
+        steps = ["v1 PORT=1112 build", "v1 PORT=1112 rm -sf", "v1 PORT=1112 up --no-start", "v1 PORT=1112 up -d"]
+        self.assertEqual(sorted(steps, key=log.index), steps)
+        self.assertFalse((self.target / "node_modules").exists())
+        self.assertEqual((self.volume / "auth.json").read_text(), "node account")
+        backup, = (self.target / ".sushi").glob("data-backup-*")
+        self.assertEqual((backup / "auth.json").read_text(), "older docker account")
+        self.assertEqual((backup / "vault.enc.json").read_text(), "older vault")
+        # The older vault and a stale lock must not follow the node account.
+        self.assertFalse((self.volume / "vault.enc.json").exists())
+        self.assertFalse((self.volume / "vault.enc.json.lock").exists())
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.recorded_method(), "build")
+
+    def test_compose_v1_too_old_to_build_offers_only_host_installs(self):
+        # Ubuntu 20.04 ships docker-compose 1.25, which rejects the compose file.
+        self.compose_v1_host("named")
+        self.account(self.volume, "docker account")
+        self.fake("docker-compose", 'printf "v1 %s\\n" "$*" >> "$TEST_LOG"; [ "$*" != "version --short" ] || echo 1.25.0')
+        code, output = self.run_piped_tty(["y", "2", "\x04"])  # ends with Ctrl-D
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("Method selection cancelled; nothing was changed", output)
+        self.assertIn("unavailable, docker-compose 1.25.0 is older than 1.27", output)
+        self.assertIn("Install method [node]", output)
+        self.assertIn("cannot build Sushi; choose 3 (node) or 4 (rust)", output)
+        self.assertNotIn("v1 build", self.log.read_text())
+        self.assertNotIn("docker rm", self.log.read_text())
+
+        result = self.run_installer("--prebuilt")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nothing was changed", result.stderr)
+        self.assertIn("--node or --rust", result.stderr)
+
+    def test_compose_v1_fresh_prebuilt_offers_other_methods_without_uninstall(self):
+        self.compose_v1_host()
+        (self.target / ".env").unlink()
+        code, output = self.run_piped_tty(["", "2"], "--prebuilt", "--port", "1112")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("Uninstall Sushi", output)
+        self.assertIn("Install method [build]", output)
+        self.assertIn("v1 PORT=1112 up -d --build", self.log.read_text())
+
+    def test_compose_v1_build_upgrade_removes_old_containers_before_starting(self):
+        # Compose v1 cannot recreate containers on current Docker Engine.
+        self.compose_v1_host("named", image="sushi_sushi")
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("mode:        build", result.stdout)
+        log = self.log.read_text()
+        steps = ["v1 PORT=1112 build", "v1 PORT=1112 rm -sf", "v1 PORT=1112 up -d"]
+        self.assertEqual(sorted(steps, key=log.index), steps)
+        self.assertNotIn("--force-recreate", log)
+        self.assertNotIn("--no-start", log)
+
+    def assert_stopped(self, pid):
+        stat = Path("/proc") / str(pid) / "stat"
+        self.assertTrue(not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+
+    def test_node_upgrade_stops_the_server_behind_the_npm_wrapper(self):
+        # Killing only `npm start` leaves the old server answering on the port.
+        self.compose_v1_host()
+        server = subprocess.Popen(["bash", "-c", "sleep 30 & echo $! > child.pid; wait"], cwd=self.target)
+        child_file = self.target / "child.pid"
+        try:
+            while not child_file.exists() or not child_file.read_text().strip():
+                time.sleep(0.01)
+            (self.target / "sushi.pid").write_text(f"{server.pid}\n")
+            result = self.run_installer()
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("mode:        node", result.stdout)
+            server.wait(timeout=5)
+            self.assert_stopped(child_file.read_text().strip())
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait()
+
+    def test_rerun_without_a_record_does_not_mistake_node_for_prebuilt(self):
+        # Every checkout ships docker-compose.prebuilt.yml.
+        self.compose_v1_host()
+        (self.target / "sushi.pid").write_text("999999\n")
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("mode:        node", result.stdout)
+        self.assertNotIn("Compose v1 is available", result.stdout)
 
     def test_explicit_upgrade_requires_clean_main_checkout(self):
         # Only an explicit --upgrade is strict: it refuses a checkout that is

@@ -32,5 +32,8 @@ next-env.d.ts
 # Vercel
 .vercel
 
+# Installer state and account backups
+/.sushi/
+
 # Python caches
 __pycache__/

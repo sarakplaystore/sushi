@@ -2912,39 +2912,22 @@ export function SshTerminalSession({
   }, [retryIn]);
 
   /**
-   * Reconnect is a confirmed fresh start, never a silent reattach: it asks the
-   * user first, disconnects the current shell, closes the resume task (the held
-   * PTY on the gateway, this browser's saved identifier, a pending auto-reattach
-   * and a pending run takeover) and opens a brand-new shell.
+   * Reconnect resumes this same terminal; it does not replace it. The saved
+   * terminal (the held PTY identifier in this browser, and a pending
+   * "go back to my command" takeover) is kept, and re-running the connect
+   * sequence reattaches to the same shell on the gateway, replaying its
+   * scrollback — a foreground command there keeps running meanwhile.
+   * Ending the saved session is what "End terminal" / closing the tab does.
+   * A connection that never opened has nothing saved, so for it this simply
+   * retries; in serverless mode it reopens the prompt in this same tab and
+   * keeps any resumable run this tab was following.
    */
   const reconnectNow = useCallback(() => {
-    if (!window.confirm(
-      "Disconnect and start a fresh shell? The saved resume session will be closed and nothing will be resumed. " +
-      "The old terminal may still be running on the gateway until its idle limit; foreground commands are usually interrupted, but detached processes may continue."
-    )) return;
-    // Close the resume task in this browser: without a saved identifier the next
-    // connect can only open a new shell (abort if storage refuses to forget it).
-    const saved = loadRetainedPtys().find((entry) => entry.tabId === tabId);
-    if (saved && !forgetRetainedPty(tabId, saved.sessionId)) {
-      setPtyRetentionError("Could not update browser storage; the saved terminal was not forgotten. Try again.");
-      return;
-    }
-    // Close the resume task: cancel a pending auto-reattach countdown…
+    // Cancel a pending auto-retry countdown; the connect sequence below
+    // supersedes it (init also clears the failure card).
     setRetryIn(null);
-    rebootRequestedAtRef.current = 0;
-    // …and a pending "go back to my command" takeover for this tab.
-    resumeRunRef.current = null;
-    publishRun(null);
-    if (modeRef.current === "ws") {
-      // Close the resume task on the gateway too: `end` destroys the held shell
-      // while the socket is still alive.
-      if (ptyReadyRef.current) sendShareControl({ type: "persistence", action: "end" });
-      ptySessionIdRef.current = null;
-      setResumeProblem(false);
-      setPtyRetention("checking");
-    }
     setConnectSeq((n) => n + 1);
-  }, [publishRun, sendShareControl, tabId]);
+  }, []);
 
   // Update theme & font size dynamically without dropping SSH session!
   useEffect(() => {
@@ -3222,15 +3205,15 @@ export function SshTerminalSession({
         </div>
 
         <div className="relative flex w-full max-w-full flex-wrap items-center gap-1.5 xl:w-auto">
-          {/* Open Companion SFTP */}
+          {/* Open SFTP at the terminal's current location */}
           <button
             type="button"
             onClick={() => onOpenCompanionSftp(currentCwd !== "~" ? currentCwd : undefined)}
             className="flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-300 transition hover:bg-sky-500/20"
-            title="Open SFTP File Manager for this host"
+            title={currentCwd !== "~" ? `Open SFTP here: ${currentCwd}` : "Open SFTP File Manager for this host (home directory)"}
           >
             <FolderKanban className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Open SFTP</span>
+            <span className="hidden sm:inline">SFTP Here</span>
           </button>
 
           {/* Open the same host as an RDP desktop */}
@@ -3514,7 +3497,7 @@ export function SshTerminalSession({
             type="button"
             onClick={reconnectNow}
             className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-slate-200 transition hover:bg-white/10"
-            title="Disconnect and start a fresh shell: closes the saved resume session instead of resuming it (asks for confirmation)"
+            title="Reconnect to this same terminal session: reattaches to the saved shell when there is one instead of starting a fresh one"
           >
             <RotateCw className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Reconnect</span>

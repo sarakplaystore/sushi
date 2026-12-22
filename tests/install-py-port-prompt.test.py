@@ -287,6 +287,8 @@ class ChooseMethodUnitTest(unittest.TestCase):
         self.assertEqual(self.install.explicit_method(["--docker"]), "build")
         self.assertEqual(self.install.explicit_method(["--prebuilt"]), "prebuilt")
         self.assertEqual(self.install.explicit_method(["--node"]), "node")
+        self.assertEqual(self.install.explicit_method(["--rust"]), "rust")
+        self.assertEqual(self.install.explicit_method(["--node", "--rust"]), "rust")
         self.assertEqual(self.install.explicit_method(["--docker", "--prebuilt"]), "prebuilt")
         self.assertEqual(self.install.explicit_method(["--prebuilt", "--node"]), "node")
         self.assertIsNone(self.install.explicit_method(["--dir", "sushi", "--port", "8080"]))
@@ -295,12 +297,14 @@ class ChooseMethodUnitTest(unittest.TestCase):
         source = FakeInput(["node"])
         self.assertEqual(self.choose(["--prebuilt"], ["x"]), "prebuilt")
         self.assertEqual(self.choose(["--node"], ["x"]), "node")
+        self.assertEqual(self.choose(["--rust"], ["x"]), "rust")
         self.assertEqual(self.choose(["--docker"], ["x"]), "build")
 
     def test_choose_method_accepts_numbered_options(self):
         self.assertEqual(self.choose([], ["1"]), "prebuilt")
         self.assertEqual(self.choose([], ["2"]), "build")
         self.assertEqual(self.choose([], ["3"]), "node")
+        self.assertEqual(self.choose([], ["4"]), "rust")
 
     def test_choose_method_accepts_aliases(self):
         self.assertEqual(self.choose([], ["fastest"]), "prebuilt")
@@ -310,6 +314,8 @@ class ChooseMethodUnitTest(unittest.TestCase):
         self.assertEqual(self.choose([], ["b"]), "build")
         self.assertEqual(self.choose([], ["nodejs"]), "node")
         self.assertEqual(self.choose([], ["n"]), "node")
+        self.assertEqual(self.choose([], ["rust"]), "rust")
+        self.assertEqual(self.choose([], ["cargo"]), "rust")
 
     def test_choose_method_reprompts_on_invalid_input(self):
         self.assertEqual(self.choose([], ["nope", "build"]), "build")

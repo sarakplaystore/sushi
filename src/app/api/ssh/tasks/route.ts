@@ -19,7 +19,8 @@ export async function OPTIONS(req: NextRequest) {
  * Lists the processes running on the SSH host, or — with `{"action": "stop",
  * "pid": N, "name": "…"}` — terminates one task: the PID is re-checked against
  * a fresh listing first (so a reused/stale PID cannot be killed by mistake),
- * then the task and its children get SIGTERM, and SIGKILL after a grace period.
+ * protected core system tasks are refused outright, then the task and its
+ * children get SIGTERM, and SIGKILL after a grace period.
  */
 export async function POST(req: NextRequest) {
   const cors = getCorsHeaders(req.headers.get("origin"));
@@ -78,6 +79,23 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(
           { ok: false, error: `PID ${pid} now belongs to ${current.name}, not ${body.name}; nothing was stopped. Refresh the list.`, pid },
           { status: 409, headers: cors }
+        );
+      }
+      // Strict protection, judged on the fresh listing (never the client's
+      // possibly stale row): core system tasks are refused here outright, so
+      // no stale page or direct API call can talk Sushi into killing sshd,
+      // systemd, the container runtime, or the login session.
+      if (current.critical) {
+        const reason =
+          current.criticalReason ||
+          "Terminating it can destabilise or bring down the whole host.";
+        return NextResponse.json(
+          {
+            ok: false,
+            error: `Refused: ${current.name} (PID ${pid}) is a protected system task. ${reason} Running tasks will not terminate it; use its service manager deliberately (for example: sudo systemctl stop …) if you really mean to stop it.`,
+            pid,
+          },
+          { status: 403, headers: cors }
         );
       }
       const { output } = await runSshCommand(creds, {

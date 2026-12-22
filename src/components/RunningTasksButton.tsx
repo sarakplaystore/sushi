@@ -1,9 +1,29 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Loader2, Power, RotateCw, X } from "lucide-react";
+import { Activity, Loader2, Power, RotateCw, ShieldAlert, X } from "lucide-react";
 import type { ConnectionCredentials, HostTask } from "@/types/connection";
 import { getAuthHeaders, resolveGatewayHttpBase, type GatewaySettings } from "@/lib/client/gateway";
+import { criticalHostTaskReason } from "@/lib/client/host-task-safety";
+
+/**
+ * Why a row is locked instead of terminable, or null when it may be stopped.
+ * The listing's own flag/reason wins; the shared classifier is the fallback for
+ * an older gateway that predates protected-task reporting.
+ */
+function protectedTaskReason(task: HostTask): string | null {
+  if (task.system) {
+    return "This is a kernel/OS thread, not a normal program; interrupting it can destabilise the host.";
+  }
+  if (task.pid <= 1) {
+    return "PID 1 is the host's init system; stopping it can halt or panic the whole machine.";
+  }
+  return task.criticalReason || criticalHostTaskReason(task);
+}
+
+function refusedMessage(task: HostTask, reason: string): string {
+  return `Refused: ${task.name} (PID ${task.pid}) is a protected system task. ${reason} Running tasks will not terminate it.`;
+}
 
 interface TasksAnswer {
   tasks?: HostTask[];
@@ -111,6 +131,15 @@ export function RunningTasksButton({ profile, gatewaySettings }: {
    * route" falls back, so a task is never signalled twice by accident.
    */
   const stopTask = useCallback(async (task: HostTask) => {
+    // Last line of defence on the client (the route refuses again server-side):
+    // a protected core task is never even sent to the host as a stop request.
+    const protectedReason = protectedTaskReason(task);
+    if (protectedReason) {
+      setConfirmPid(null);
+      setNotice("");
+      setError(refusedMessage(task, protectedReason));
+      return;
+    }
     stopRequestRef.current?.abort();
     const controller = new AbortController();
     stopRequestRef.current = controller;
@@ -237,6 +266,14 @@ export function RunningTasksButton({ profile, gatewaySettings }: {
               </label>
               {tasks && <span className="text-slate-400">{visible.length} task{visible.length === 1 ? "" : "s"}</span>}
             </div>
+            {tasks && visible.some((task) => protectedTaskReason(task)) && (
+              <p className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs leading-snug text-rose-100">
+                <strong>Strict protection:</strong> core Ubuntu, SSH, container-runtime and
+                login-session tasks are locked and cannot be terminated here. Terminating them
+                can disconnect SSH, stop every container, kill the desktop session, or bring
+                the whole host down — Sushi will refuse those stops.
+              </p>
+            )}
             {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
             {notice && <p className="text-xs text-emerald-300">{notice}</p>}
             {!tasks && loading && <p className="text-xs text-slate-400">Reading tasks…</p>}
@@ -255,7 +292,9 @@ export function RunningTasksButton({ profile, gatewaySettings }: {
                     </tr>
                   </thead>
                   <tbody>
-                    {visible.map((task) => (
+                    {visible.map((task) => {
+                      const protectedReason = protectedTaskReason(task);
+                      return (
                       <tr key={task.pid} className="border-t border-white/5 align-top">
                         <td className="px-2 py-1.5">
                           <div className="truncate font-semibold">{task.name}</div>
@@ -271,9 +310,24 @@ export function RunningTasksButton({ profile, gatewaySettings }: {
                             <span className="text-slate-500" title={task.system ? "System threads can't be stopped" : "This process can't be stopped"}>
                               —
                             </span>
+                          ) : protectedReason ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmPid(null);
+                                setNotice("");
+                                setError(refusedMessage(task, protectedReason));
+                              }}
+                              className="flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 font-semibold text-rose-100 transition hover:bg-rose-500/20"
+                              title={`${protectedReason} Sushi will not terminate it here.`}
+                              aria-label={`Protected system task ${task.name} (PID ${task.pid})`}
+                            >
+                              <ShieldAlert className="h-3.5 w-3.5" />
+                              Protected
+                            </button>
                           ) : confirmPid === task.pid ? (
                             <span className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-medium text-amber-200">Stop it?</span>
+                              <span className="font-medium text-amber-200">Stop it? Its children go too.</span>
                               <button
                                 type="button"
                                 onClick={() => void stopTask(task)}
@@ -308,7 +362,8 @@ export function RunningTasksButton({ profile, gatewaySettings }: {
                           )}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

@@ -233,4 +233,8 @@ export interface HostTask {
   command: string;
   /** A kernel thread rather than a program. */
   system: boolean;
+  /** A core system task (sshd, systemd, container runtime, …) that must not be terminated here. */
+  critical?: boolean;
+  /** Strict user-facing reason when `critical` is set. */
+  criticalReason?: string;
 }

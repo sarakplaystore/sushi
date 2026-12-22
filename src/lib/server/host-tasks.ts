@@ -7,6 +7,7 @@
  * `ps` both accept these options.
  */
 import type { HostTask } from "@/types/connection";
+import { criticalHostTaskReason } from "@/lib/client/host-task-safety";
 
 const NAMES = "SUSHI_TASK_NAMES";
 const ROWS = "SUSHI_TASK_ROWS";
@@ -69,7 +70,7 @@ export function parseHostTasksOutput(output: string): HostTask[] {
     const ppid = Number(ppidText);
     // The listing itself (and its ps / cut children) is not one of the user's tasks.
     if (self && (pid === self || ppid === self)) continue;
-    tasks.push({
+    const task: HostTask = {
       pid,
       user,
       cpu: Number(cpu.replace(",", ".")),
@@ -78,7 +79,15 @@ export function parseHostTasksOutput(output: string): HostTask[] {
       command: command.trim(),
       name: taskName(comms.get(pid) || "", command),
       system: /^\[.*\]$/.test(command.trim()),
-    });
+    };
+    // Core system tasks (sshd, systemd, dockerd, …) are strictly protected:
+    // the flag (and its reason) travels to the dialog and the stop route.
+    const criticalReason = criticalHostTaskReason(task);
+    if (criticalReason) {
+      task.critical = true;
+      task.criticalReason = criticalReason;
+    }
+    tasks.push(task);
   }
   if (!tasks.length) {
     throw new Error("This host's `ps` command cannot list tasks.");

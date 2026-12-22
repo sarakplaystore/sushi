@@ -3,7 +3,7 @@ import type { ClientChannel } from "ssh2";
 import { NextRequest, NextResponse } from "next/server";
 import type { ConnectionCredentials } from "@/types/connection";
 import { shellQuote } from "@/lib/server/ssh-client";
-import { acquireSsh, openExecChannel, type SshLease } from "@/lib/server/ssh-pool";
+import { acquireSsh, openExecChannel, runSshCommand, type SshLease } from "@/lib/server/ssh-pool";
 import { getCorsHeaders, verifyRequestAccess } from "@/lib/server/security";
 import { META_REGEX, PROMPT_HINT_RE, splitEmittable } from "@/lib/server/exec-stream";
 import { pumpExecInput, readExecStart } from "@/lib/server/exec-input";
@@ -13,6 +13,7 @@ import {
   createKeyChannelPath,
   createRunLogPath,
   createSudoAnswerer,
+  parseKeyDeliveryResult,
   type ExecElevation,
 } from "@/lib/server/exec-script";
 
@@ -265,15 +266,53 @@ export async function POST(req: NextRequest) {
               // Ctrl+C interrupt the command instead of killing the connection.
               if (inputReader) {
                 const chRef = ch;
+                const writeChannel = (data: string) => {
+                  try {
+                    chRef.write(data);
+                  } catch {
+                    // channel already closed
+                  }
+                };
+                // With a key channel the command reads the FIFO, not this SSH
+                // channel's stdin, so typed input has to be written there. It rides
+                // on the same connection; keys typed during a write go out together.
+                let pendingKeys = "";
+                let forwarding = false;
+                const forwardKeys = async (path: string) => {
+                  if (forwarding) return;
+                  forwarding = true;
+                  while (pendingKeys && !finished) {
+                    const keys = pendingKeys.slice(0, 512);
+                    pendingKeys = pendingKeys.slice(keys.length);
+                    try {
+                      const { output } = await runSshCommand(creds, {
+                        script: buildKeyDeliveryScript(path, keys),
+                        timeoutMs: 12000,
+                        maxWaitMs: 8000,
+                      });
+                      // No FIFO on this host: the command reads the channel itself.
+                      if (parseKeyDeliveryResult(output) === "missing") writeChannel(keys);
+                    } catch {
+                      // the connection dropped; the client can retry via /keys
+                    }
+                  }
+                  forwarding = false;
+                };
                 void pumpExecInput(inputReader, inputCarry, {
                   onInput: (data) => {
-                    try {
-                      chRef.write(data);
-                    } catch {
-                      // channel already closed
+                    if (!keyChannel) {
+                      writeChannel(data);
+                      return;
                     }
+                    pendingKeys += data;
+                    void forwardKeys(keyChannel);
                   },
                   onSignal: (signal) => {
+                    if (keyChannel && signal === "INT") {
+                      pendingKeys += "\x03";
+                      void forwardKeys(keyChannel);
+                      return;
+                    }
                     try {
                       chRef.signal(signal);
                     } catch {

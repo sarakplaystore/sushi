@@ -645,6 +645,10 @@ export function SshTerminalSession({
   /** True while the tab is showing the log of a run it did not start. */
   const [reattached, setReattached] = useState(false);
   const runLogBytesRef = useRef(0);
+  /** Keys typed at the terminal belong to a run being followed, not to a new command. */
+  const followingRunRef = useRef(false);
+  /** Reads the followed run's log right away (the echo of what was just typed). */
+  const pollRunNowRef = useRef<() => void>(() => {});
   /** The resumed command is being followed; its log tail is redrawn here. */
   const [trackingRun, setTrackingRun] = useState(false);
   const [connectSeq, setConnectSeq] = useState(0);
@@ -1260,6 +1264,8 @@ export function SshTerminalSession({
         publishRun(null);
         return;
       }
+      followingRunRef.current = false;
+      setReattached(false);
       publishRun({
         id: `run-${randomUUID()}`,
         profile: {
@@ -1351,6 +1357,7 @@ export function SshTerminalSession({
         `\x1b[90m↳ resuming \x1b[0m\x1b[1m${run.command}\x1b[0m\x1b[90m on ${label} — started ${new Date(run.startedAt).toLocaleString()}\x1b[0m`
       );
 
+      followingRunRef.current = Boolean(run.keyChannel && run.running);
       if (run.keyChannel && run.running) {
         keyChannelRef.current = { path: run.keyChannel, credentials };
         setKeyChannelActive(true);
@@ -1383,6 +1390,7 @@ export function SshTerminalSession({
               ".\x1b[0m"
           );
           setTrackingRun(false);
+          followingRunRef.current = false;
           updateRun({ running: false });
           if (run.keyChannel) {
             keyChannelRef.current = null;
@@ -1415,6 +1423,9 @@ export function SshTerminalSession({
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let misses = 0;
+    let polling = false;
+    let pollAgain = false;
+    let typedAt = 0;
     const credentials: ConnectionCredentials = {
       host: profile.host,
       port: profile.port,
@@ -1428,11 +1439,13 @@ export function SshTerminalSession({
     const tick = async () => {
       const run = currentRunRef.current;
       if (stopped || !run || !run.keyChannel) return;
+      polling = true;
       const status = await fetchRunStatus(
         { credentials, keyChannel: run.keyChannel, runLog: run.runLog, tailBytes: 256 * 1024 },
         gatewaySettings,
         { timeoutMs: 12000 }
       );
+      polling = false;
       if (stopped) return;
       if (!status.ok) {
         misses += 1;
@@ -1454,6 +1467,7 @@ export function SshTerminalSession({
       if (!status.running) {
         setTrackingRun(false);
         setReattached(false);
+        followingRunRef.current = false;
         keyChannelRef.current = null;
         setKeyChannelActive(false);
         updateRun({ running: false });
@@ -1462,12 +1476,26 @@ export function SshTerminalSession({
         if (t) writePrompt(t);
         return;
       }
-      timer = setTimeout(() => void tick(), 4000);
+      // Poll quickly while the user is answering, slowly while just watching.
+      const delay = pollAgain ? 0 : Date.now() - typedAt < 10_000 ? 700 : 4000;
+      pollAgain = false;
+      timer = setTimeout(() => void tick(), delay);
+    };
+
+    pollRunNowRef.current = () => {
+      typedAt = Date.now();
+      if (polling) {
+        pollAgain = true;
+        return;
+      }
+      if (timer) clearTimeout(timer);
+      void tick();
     };
 
     void tick();
     return () => {
       stopped = true;
+      pollRunNowRef.current = () => {};
       if (timer) clearTimeout(timer);
     };
   }, [gatewaySettings, profile, reattached, updateRun, writePrompt]);
@@ -1483,7 +1511,18 @@ export function SshTerminalSession({
   const stopTrackingRun = useCallback(() => {
     setTrackingRun(false);
     setReattached(false);
-  }, []);
+    if (!followingRunRef.current) return;
+    followingRunRef.current = false;
+    keyChannelRef.current = null;
+    keyBatcherRef.current?.dispose();
+    keyBatcherRef.current = null;
+    setKeyChannelActive(false);
+    const term = termRef.current;
+    if (term) {
+      term.write("\r\n");
+      writePrompt(term);
+    }
+  }, [writePrompt]);
 
   /**
    * Writes raw bytes into the running command's keystroke FIFO.
@@ -1510,6 +1549,7 @@ export function SshTerminalSession({
       if (result === "missing") {
         // The command finished, or this host cannot host a key channel (no
         // `script`/`mkfifo`). Drop it so typing falls back to the replay path.
+        followingRunRef.current = false;
         keyChannelRef.current = null;
         keyBatcherRef.current?.dispose();
         keyBatcherRef.current = null;
@@ -1522,6 +1562,7 @@ export function SshTerminalSession({
         setMenuNote("The key press could not be delivered. Check the connection and try again.");
       } else {
         setMenuNote(null);
+        pollRunNowRef.current();
       }
       return result === "delivered";
     },
@@ -1533,9 +1574,7 @@ export function SshTerminalSession({
     (keys: string) => {
       if (!keys) return;
       if (!keyBatcherRef.current) {
-        keyBatcherRef.current = createKeyBatcher((batch) => {
-          void flushChannelKeys(batch);
-        });
+        keyBatcherRef.current = createKeyBatcher((batch) => flushChannelKeys(batch));
       }
       keyBatcherRef.current.push(keys);
       // A menu or a prompt must react at once; ordinary typing is worth batching.
@@ -1856,10 +1895,30 @@ export function SshTerminalSession({
         setExecBusy(false);
         // When a password prompt was started, the prompt itself is the cursor.
         // A lost session keeps the error card instead of a prompt.
-        if (!secretPromptRef.current && !sessionLost) writePrompt(term);
+        // A command that outlived its request is still waiting for input: keep the
+        // keyboard on it (no shell prompt) until the log follower takes over.
+        const run = currentRunRef.current;
+        if (noTimeoutRef.current && run?.running && run.keyChannel) {
+          keyChannelRef.current = {
+            path: run.keyChannel,
+            credentials: {
+              host: profile.host,
+              port: profile.port,
+              username: profile.username,
+              authMethod: profile.authMethod,
+              password: profile.password,
+              privateKey: profile.privateKey,
+              passphrase: profile.passphrase,
+            },
+          };
+          followingRunRef.current = true;
+          setKeyChannelActive(true);
+        } else if (!secretPromptRef.current && !sessionLost) {
+          writePrompt(term);
+        }
       }
     },
-    [askSudoPassword, beginRun, enterRootMode, execServerless, profile.username, probeElevation, updateRun, writePrompt]
+    [askSudoPassword, beginRun, enterRootMode, execServerless, profile, probeElevation, updateRun, writePrompt]
   );
 
   /**
@@ -2170,6 +2229,13 @@ export function SshTerminalSession({
           return;
         }
 
+        // Following a command that is still running on the host (the request that
+        // started it is gone): keys answer it instead of typing a new command.
+        if (followingRunRef.current && keyChannelRef.current) {
+          queueChannelKeysRef.current(data);
+          return;
+        }
+
         // One chunk, one editor pass: the editor parses escape sequences itself,
         // because a sequence (or a CRLF) can be split across two onData events.
         // It handles ← → Home End Delete ↑ ↓ Ctrl+A/E/U/K/W and bracketed paste, and
@@ -2233,7 +2299,7 @@ export function SshTerminalSession({
       // commands, and let the real PTY / running programs handle their own paste.
       const pasteContainer = containerRef.current;
       const onPaste = (event: ClipboardEvent) => {
-        if (modeRef.current !== "serverless" || execBusyRef.current || secretPromptRef.current ||
+        if (modeRef.current !== "serverless" || execBusyRef.current || followingRunRef.current || secretPromptRef.current ||
             connectingRef.current || connectFailureRef.current || !event.clipboardData) return;
         const text = event.clipboardData.getData("text/plain");
         if (!text) return;

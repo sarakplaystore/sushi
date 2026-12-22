@@ -232,12 +232,14 @@ export function buildExecScript({
     ...(pipedInput
       ? [`( sleep 1; printf %s ${shellQuote(pipedInput)} > ${quotedChannel} ) 2>/dev/null &`]
       : []),
+    // `-f` flushes the typescript on every write: without it the run log stays empty
+    // until a few KB pile up, so a resumed session never shows the question.
     // script(1) streams the session live to stdout AND writes it to the typescript
     // file (scriptFile = the run log for no-timeout runs, /dev/null otherwise). If the
     // SSH channel drops, stdout writes fail but script(1) keeps running (verified:
     // it survives write errors), so the command's terminal stays alive, the log keeps
     // the full session, and keys still arrive through the FIFO.
-    `SHELL="${SHELL_PICK}" script -q -c ${shellQuote(body)} ${shellQuote(scriptFile)} <&9`,
+    `SHELL="${SHELL_PICK}" script -q -f -c ${shellQuote(body)} ${shellQuote(scriptFile)} <&9`,
     "__sushi_script_ec=$?",
     "exec 9<&-",
     "exit $__sushi_script_ec",

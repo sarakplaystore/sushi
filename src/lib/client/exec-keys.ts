@@ -53,38 +53,50 @@ export async function sendKeyChannelInput(
   }
 }
 
+/** The key route accepts at most this many characters per request. */
+const MAX_KEYS_PER_REQUEST = 512;
+
 /**
  * Merges keystrokes typed in quick succession into one round trip.
  *
- * Every delivery is its own SSH exec, so a word typed at 30 ms per character would
- * otherwise become one round trip per character. Keys that drive a terminal UI
- * (arrows, Enter, Escape) are flushed immediately instead — a menu must react at once.
+ * Only one delivery is in flight at a time: whatever is typed meanwhile is sent
+ * together in the next one, so a slow link never builds up a queue of one request
+ * per key. The short delay is not restarted by each key, so continuous typing still
+ * reaches the host.
  */
 export function createKeyBatcher(
   flush: (keys: string) => void | Promise<unknown>,
-  delayMs = 180
+  delayMs = 40
 ): { push: (data: string) => void; flushNow: () => void; dispose: () => void } {
   let buffer = "";
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let sending = false;
 
   const run = () => {
+    if (timer) clearTimeout(timer);
     timer = null;
-    if (!buffer) return;
-    const payload = buffer;
-    buffer = "";
-    void flush(payload);
+    if (sending || !buffer) return;
+    const payload = buffer.slice(0, MAX_KEYS_PER_REQUEST);
+    buffer = buffer.slice(payload.length);
+    const result = flush(payload);
+    if (!result) {
+      if (buffer) run();
+      return;
+    }
+    sending = true;
+    const done = () => {
+      sending = false;
+      run();
+    };
+    void result.then(done, done);
   };
 
   return {
     push(data: string) {
       buffer += data;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(run, delayMs);
+      if (!timer) timer = setTimeout(run, delayMs);
     },
-    flushNow() {
-      if (timer) clearTimeout(timer);
-      run();
-    },
+    flushNow: run,
     dispose() {
       if (timer) clearTimeout(timer);
       timer = null;

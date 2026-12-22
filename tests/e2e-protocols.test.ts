@@ -2477,7 +2477,7 @@ async function runTests() {
   // script(1) runs the body with $SHELL -c: bash is picked inline, never /bin/sh
   // (dash would kill `bash <(curl …)` with `Syntax error: "(" unexpected`).
   assert.match(menuScript.script, /^__sushi_shell=\$\(command -v bash/);
-  assert.match(menuScript.script, /SHELL="\$\(command -v bash[^"]*" script -q -c '/);
+  assert.match(menuScript.script, /SHELL="\$\(command -v bash[^"]*" script -q -f -c '/);
   assert.ok(!menuScript.script.includes("SHELL=/bin/sh"), "never force dash for script(1)");
   // The FIFO writer is disowned where possible, so bash prints no
   // `Terminated ( sleep 3900 > "$__sushi_keys" … )` noise when the trap kills it.
@@ -2544,7 +2544,7 @@ async function runTests() {
     assert.ok(nt.runLog && isRunLogPath(nt.runLog), `run log path returned: ${String(nt.runLog)}`);
     assert.match(nt.script, /sleep 86400/);
     assert.ok(
-      nt.script.includes(`script -q -c `) && nt.script.includes(`'${nt.runLog}' <&9`),
+      nt.script.includes(`script -q -f -c `) && nt.script.includes(`'${nt.runLog}' <&9`),
       "no-timeout runs log the session to the run log via script(1)'s typescript file"
     );
     assert.ok(!nt.script.includes("tail -n +1 -F"), "no tail helper needed");

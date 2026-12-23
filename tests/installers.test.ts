@@ -56,6 +56,8 @@ const rustPyPath = py.slice(py.indexOf("def install_with_rust"), py.indexOf("# n
 assert.ok(!rustPyPath.includes("require_node"), "install.py's Rust path does not require preinstalled Node.js");
 assert.match(py, /detect_public_ip/, "detects the server's public IPv4 for the summary link");
 assert.match(py, /SUSHI_PUBLIC_IP/, "lets SUSHI_PUBLIC_IP override the detected address");
+assert.match(py, /PUBLIC_IP_METADATA/, "Python installer falls back to cloud metadata for the public IP");
+assert.match(py, /checkip\.amazonaws\.com/, "Python installer has an extra public IP echo fallback");
 assert.match(py, /Local:/, "shows localhost as the local check beside the public link");
 assert.match(py, /Install method/, "prompts for the install method");
 assert.match(py, /prebuilt/, "recommends the fastest prebuilt image when Docker works");
@@ -120,6 +122,9 @@ assert.match(sh, /spec_fits "prebuilt"/, "install-vps.sh only defaults to prebui
 assert.match(sh, /spec_note "\$MODE"/, "install-vps.sh explains the spec-checked default after Enter");
 assert.match(sh, /spec_warn "\$MODE"/, "install-vps.sh warns when an explicit choice exceeds the specs");
 assert.match(sh, /detect_public_ip/, "detects the server's public IPv4 for the summary link");
+assert.match(sh, /checkip\.amazonaws\.com/, "shell installer has an extra public IP echo fallback");
+assert.match(sh, /169\.254\.169\.254\/latest\/meta-data\/public-ipv4/, "shell installer falls back to cloud metadata");
+assert.match(sh, /SUSHI_PUBLIC_IP=<ip>/, "shell installer explains the public IP override");
 assert.match(sh, /Domain for HTTPS \(optional/, "offers an optional domain prompt");
 assert.match(sh, /--no-domain/, "can skip the domain prompt");
 assert.match(sh, /VPS IP link/, "prints the direct IP link next to an HTTPS URL");
@@ -169,6 +174,14 @@ assert.match(rs, /fn allow_firewall_port/, "the Rust installer opens the host fi
 assert.match(rs, /fn verify_public_access/, "the Rust installer diagnoses blocked public URLs");
 assert.match(rs, /ssh -N -L \{port\}:127\.0\.0\.1:\{port\}/, "the Rust installer offers an SSH tunnel");
 assert.match(rs, /fn is_oracle_cloud/, "the Rust installer detects Oracle Cloud");
+assert.match(rs, /fn detect_public_ip_uncached/, "the Rust installer detects the public IP from outside the host");
+assert.match(
+  rs,
+  /const PUBLIC_IP_ENDPOINTS[^;]*api\.ipify\.org[^;]*ifconfig\.me\/ip[^;]*icanhazip\.com/s,
+  "the Rust installer asks public IP echo services instead of only its private interface"
+);
+assert.match(rs, /169\.254\.169\.254\/latest\/meta-data\/public-ipv4/, "the Rust installer falls back to cloud metadata");
+assert.match(rs, /SUSHI_PUBLIC_IP=<ip>/, "the Rust installer explains the public IP override when detection fails");
 assert.match(
   rs,
   /Checkout is not a clean \{\} branch; using the local copy without pulling/,

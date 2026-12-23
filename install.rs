@@ -31,6 +31,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -1231,13 +1232,66 @@ fn is_private_ipv4(raw: &str) -> bool {
         || (octets[0] == 192 && octets[1] == 168)
 }
 
-fn detect_public_ip() -> Option<String> {
+/// External "what is my IP" services, tried in order with short timeouts.
+/// Behind cloud NAT (e.g. Oracle Cloud's 10.0.0.x VCN) the local interface
+/// address is private, so only an outside echo service reveals the public IP.
+const PUBLIC_IP_ENDPOINTS: &[&str] = &[
+    "https://api.ipify.org",
+    "https://ifconfig.me/ip",
+    "https://icanhazip.com",
+    "https://checkip.amazonaws.com",
+];
+
+fn first_ipv4_line(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let candidate = line.trim();
+        if parse_ipv4_octets(candidate).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn detect_public_ip_uncached() -> Option<String> {
     if let Ok(override_ip) = env::var("SUSHI_PUBLIC_IP") {
         let candidate = override_ip.trim().to_string();
         if parse_ipv4_octets(&candidate).is_some() {
             return Some(candidate);
         }
         warn(&format!("Ignoring SUSHI_PUBLIC_IP={candidate} (not an IPv4 address); detecting it instead."));
+    }
+    for &endpoint in PUBLIC_IP_ENDPOINTS {
+        if let Some(body) = run_capture("curl", &["-fsS", "-m", "3", endpoint], None) {
+            if let Some(ip) = first_ipv4_line(&body) {
+                return Some(ip);
+            }
+        }
+    }
+    // Cloud metadata fallback when outbound echo lookups are blocked.
+    // (Oracle Cloud IMDS exposes only the private VCN IP; its NAT is 1:1 so
+    // the echo services above are what reveal the public address there.)
+    for (headers, url) in [
+        (&[][..], "http://169.254.169.254/latest/meta-data/public-ipv4"),
+        (
+            &["Metadata-Flavor: Google"][..],
+            "http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip",
+        ),
+        (
+            &["Metadata: true"][..],
+            "http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIp?api-version=2021-02-01&format=text",
+        ),
+    ] {
+        let mut args = vec!["-fsS", "-m", "2"];
+        for &header in headers {
+            args.push("-H");
+            args.push(header);
+        }
+        args.push(url);
+        if let Some(body) = run_capture("curl", &args, None) {
+            if let Some(ip) = first_ipv4_line(&body) {
+                return Some(ip);
+            }
+        }
     }
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("1.1.1.1:80").ok()?;
@@ -1247,6 +1301,11 @@ fn detect_public_ip() -> Option<String> {
     } else {
         None
     }
+}
+
+fn detect_public_ip() -> Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(detect_public_ip_uncached).clone()
 }
 
 fn run_firewall_cmd(script: &str, interactive: bool) -> Option<String> {
@@ -1440,10 +1499,11 @@ fn print_summary(config: &Config, target: &Path, port: u16, data_dir: &Path, pid
             }
             Some(ip) => {
                 println!("  Open:      {}", styled("1", &local_url));
-                println!("  Note:      this host's own address is http://{ip}:{port} (private — open your provider's public IP instead)");
+                println!("  Note:      this host's own address is http://{ip}:{port} (private — open your provider's public IP instead, or set SUSHI_PUBLIC_IP=<ip> and rerun)");
             }
             None => {
                 println!("  Open:      {}", styled("1", &local_url));
+                println!("  Note:      could not detect the public IP — open your provider's public IP, or set SUSHI_PUBLIC_IP=<ip> and rerun");
             }
         }
     } else {

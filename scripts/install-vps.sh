@@ -580,7 +580,7 @@ is_private_ipv4() {
 # Order: explicit SUSHI_PUBLIC_IP, public lookup, then the host's own address
 # (which is public on many VPSes and private behind cloud NAT).
 detect_public_ip() {
-  local ip="" endpoint
+  local ip="" endpoint pair header url
   if [ -n "${SUSHI_PUBLIC_IP:-}" ]; then
     if is_ipv4 "$SUSHI_PUBLIC_IP"; then
       printf '%s' "$SUSHI_PUBLIC_IP"
@@ -590,8 +590,24 @@ detect_public_ip() {
       "$SUSHI_PUBLIC_IP" >&2
   fi
   if have curl; then
-    for endpoint in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+    for endpoint in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com https://checkip.amazonaws.com; do
       ip="$(curl -fsS -m 4 "$endpoint" 2>/dev/null | tr -d '[:space:]' || true)"
+      if is_ipv4 "$ip"; then printf '%s' "$ip"; return 0; fi
+    done
+    # Cloud metadata fallback when outbound echo lookups are blocked.
+    # (Oracle Cloud IMDS exposes only the private VCN IP; its NAT is 1:1, so
+    # the echo services above are what reveal the public address there.)
+    for pair in \
+      "|http://169.254.169.254/latest/meta-data/public-ipv4" \
+      "Metadata-Flavor: Google|http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip" \
+      "Metadata: true|http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIp?api-version=2021-02-01&format=text"; do
+      header="${pair%%|*}"
+      url="${pair#*|}"
+      if [ -n "$header" ]; then
+        ip="$(curl -fsS -m 2 -H "$header" "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+      else
+        ip="$(curl -fsS -m 2 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+      fi
       if is_ipv4 "$ip"; then printf '%s' "$ip"; return 0; fi
     done
   fi
@@ -795,10 +811,10 @@ if [ -n "$PUBLIC_ADDR" ]; then
   if [ "$PUBLIC_ADDR_PRIVATE" -eq 0 ]; then
     echo "  address:     http://$PUBLIC_ADDR:$PORT"
   else
-    echo "  address:     http://$PUBLIC_ADDR:$PORT (local/private — use your provider's public IP)"
+    echo "  address:     http://$PUBLIC_ADDR:$PORT (local/private — use your provider's public IP, or set SUSHI_PUBLIC_IP=<ip>)"
   fi
 else
-  echo "  address:     http://<your-vps-ip>:$PORT (public IP could not be detected)"
+  echo "  address:     http://<your-vps-ip>:$PORT (public IP could not be detected — set SUSHI_PUBLIC_IP=<ip>)"
 fi
 [ -n "$HTTPS_DOMAIN" ] && echo "  HTTPS:       https://$HTTPS_DOMAIN"
 echo
@@ -1512,7 +1528,7 @@ echo
 if [ -z "$HTTPS_DOMAIN" ]; then
   if [ "$PUBLIC_ADDR_PRIVATE" -eq 1 ]; then
     echo "  Note: this host's own address is http://${PUBLIC_ADDR}:${PORT} (private, it is behind NAT);"
-    echo "        open your provider's public IP instead."
+    echo "        open your provider's public IP instead, or set SUSHI_PUBLIC_IP=<ip> and rerun."
   fi
   printf '\033[33m  Next: open the link above and create the admin account immediately, then put HTTPS\n'
   printf '  in front of it (re-run with --https your.domain) before exposing it publicly.\033[0m\n'

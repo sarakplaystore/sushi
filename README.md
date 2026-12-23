@@ -534,8 +534,11 @@ the runtime directory and download mirror.
 A third, **optional** prompt asks for a domain for HTTPS: press **Enter** to keep
 plain `http://<ip>:<port>`, or type e.g. `sushi.example.com` to add Caddy with
 automatic HTTPS (`--domain` / `--https` bypass the prompt, `--no-domain` never asks).
-The installer detects the server's public IPv4 (or uses `SUSHI_PUBLIC_IP` when set)
+The installer detects the server's public IPv4 (via public IP echo services,
+with cloud-metadata and local-interface fallbacks, or `SUSHI_PUBLIC_IP` when set)
 and finishes with a ready-to-open link, plus the direct IP link when HTTPS is used.
+Behind NAT with outbound lookups blocked, set `SUSHI_PUBLIC_IP=<your-vps-ip>`
+before running so the summary prints that address instead of the private one.
 **`python3 install.py` behaves the same way**: it prompts for the method and the
 port before downloading or building (Node.js port path included), falls back to
 the recommendation and the default when it cannot prompt, and prints the same

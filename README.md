@@ -1348,6 +1348,8 @@ Supported private keys: OpenSSH (`BEGIN OPENSSH PRIVATE KEY`, incl. passphrase-p
 `BEGIN ENCRYPTED PRIVATE KEY`, converted automatically for RSA, ECDSA and Ed25519) and PuTTY `.ppk` v2 RSA keys
 (for other `.ppk` keys use PuTTYgen → *Conversions → Export OpenSSH key*).
 Keys mangled by copy & paste (CRLF, indentation, one-line keys, literal `\n`) are repaired automatically.
+When a host has both a private key and a password saved, Sushi tries the **private key first** and falls back
+to the password (then keyboard-interactive/PAM) if the key is rejected or cannot be used.
 
 ---
 

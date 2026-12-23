@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { Client, type ConnectConfig, type SFTPWrapper, type Attributes } from "ssh2";
+import {
+  Client,
+  type AuthenticationType,
+  type ConnectConfig,
+  type SFTPWrapper,
+  type Attributes,
+} from "ssh2";
 import type {
   ConnectionCredentials,
   SftpEntry,
@@ -114,7 +120,14 @@ export interface DescribeSshErrorOptions {
  */
 export function describeSshError(
   err: unknown,
-  target: { host: string; port: number; username?: string; authMethod?: string },
+  target: {
+    host: string;
+    port: number;
+    username?: string;
+    authMethod?: string;
+    /** A private key and a password were both available (key first, then password). */
+    triedKeyAndPassword?: boolean;
+  },
   options: DescribeSshErrorOptions = {}
 ): string {
   const onVercel = options.onVercel ?? RUNNING_ON_VERCEL;
@@ -146,6 +159,9 @@ export function describeSshError(
   }
   if (/All configured authentication methods failed/i.test(raw)) {
     const who = `${target.username || "user"}@${target.host}`;
+    if (target.triedKeyAndPassword) {
+      return `Authentication failed for ${who}: the server rejected both the private key and the password. Make sure the key's public half is in ~/.ssh/authorized_keys for "${target.username}", or check the password.`;
+    }
     return target.authMethod === "privateKey"
       ? `Authentication failed for ${who}: the server rejected this private key. Make sure its public key is in ~/.ssh/authorized_keys for "${target.username}".`
       : `Authentication failed for ${who}: wrong username or password, or the server has password logins disabled (PasswordAuthentication no) — use SSH key authentication instead.`;
@@ -172,7 +188,15 @@ export async function connectSsh(
     throw new Error("SSH username is required.");
   }
 
-  const target = {
+  const hasKeyField = Boolean(creds.privateKey?.trim());
+  const hasPassword = Boolean(creds.password);
+  const target: {
+    host: string;
+    port: number;
+    username: string;
+    authMethod?: string;
+    triedKeyAndPassword?: boolean;
+  } = {
     host: resolved.host,
     port,
     username: creds.username.trim(),
@@ -261,6 +285,10 @@ export async function connectSsh(
       keepaliveInterval: 15000,
       keepaliveCountMax: 3,
       tryKeyboard: true,
+      // ssh2's default order tries password before publickey. Set the start of
+      // the order here (filled in below) so the private key is tried first and
+      // the password (then PAM) is only a fallback when both are saved.
+      authHandler: [],
       hostVerifier: (key: Buffer | string) => {
         try {
           const buf = Buffer.isBuffer(key) ? key : Buffer.from(key, "hex");
@@ -277,31 +305,49 @@ export async function connectSsh(
       },
     };
 
-    if (creds.authMethod === "privateKey" || (creds.privateKey && creds.privateKey.trim())) {
-      if (!creds.privateKey?.trim()) {
-        clearTimeout(timer);
-        settled = true;
-        reject(new Error("Private key is required when using key authentication."));
-        return;
-      }
-      try {
-        const normalized = normalizePrivateKeyForSsh(
-          creds.privateKey,
-          creds.passphrase || undefined
-        );
-        config.privateKey = normalized.privateKey;
-        if (normalized.passphrase) {
-          config.passphrase = normalized.passphrase;
+    const authOrder: AuthenticationType[] = ["none"];
+    let keyReady = false;
+
+    if (creds.authMethod === "privateKey" || hasKeyField) {
+      if (!hasKeyField) {
+        if (!hasPassword) {
+          clearTimeout(timer);
+          settled = true;
+          reject(new Error("Private key is required when using key authentication."));
+          return;
         }
-      } catch (err) {
-        clearTimeout(timer);
-        settled = true;
-        reject(err instanceof Error ? err : new Error("Invalid private key."));
-        return;
+      } else {
+        try {
+          const normalized = normalizePrivateKeyForSsh(
+            creds.privateKey!,
+            creds.passphrase || undefined
+          );
+          config.privateKey = normalized.privateKey;
+          if (normalized.passphrase) {
+            config.passphrase = normalized.passphrase;
+          }
+          keyReady = true;
+          authOrder.push("publickey");
+        } catch (err) {
+          // An unusable key (missing passphrase, bad format) falls through to
+          // the password when one was saved; otherwise report why the key failed.
+          if (!hasPassword) {
+            clearTimeout(timer);
+            settled = true;
+            reject(err instanceof Error ? err : new Error("Invalid private key."));
+            return;
+          }
+        }
       }
-    } else {
-      config.password = creds.password ?? "";
     }
+
+    if (hasPassword) {
+      config.password = creds.password;
+      authOrder.push("password");
+    }
+    authOrder.push("keyboard-interactive");
+    config.authHandler = authOrder;
+    target.triedKeyAndPassword = keyReady && hasPassword;
 
     try {
       sock = net.createConnection({

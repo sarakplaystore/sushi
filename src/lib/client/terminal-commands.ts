@@ -173,6 +173,63 @@ export const SUDO_NEEDS_PASSWORD_RE =
 export const SUDO_WRONG_PASSWORD_RE =
   /incorrect password attempt|sorry, try again|authentication failure/i;
 
+/** sudo saying this account may not use sudo at all (no password will help). */
+export const SUDO_NOT_ALLOWED_RE =
+  /not in the sudoers file|is not allowed to execute sudo|not in the sudoers database/i;
+
+/**
+ * Interprets a failed `sudo -n` / `sudo -S` probe (`true` through sudo).
+ *
+ * sudo's wording varies across versions, sudo-rs, PAM stacks and hosts with a
+ * custom sudo wrapper: on some servers `sudo -n` fails with no output at all, or
+ * with text none of the usual patterns match. Since the usual reason a non-root
+ * login fails `sudo -n` is "a password is required", those cases must still ask
+ * for the user's sudo password instead of giving up with a generic error. A
+ * missing sudo binary, an explicit "not in the sudoers file", or a silent failure
+ * after a password was already tried rules out asking again.
+ */
+export function interpretSudoProbeFailure(
+  text: string,
+  passwordGiven = false
+): { needsPassword: boolean; message: string } {
+  const clean = text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim();
+  const firstLine =
+    clean.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
+
+  if (/command not found|not found/i.test(firstLine)) {
+    return {
+      needsPassword: false,
+      message: "sudo is not installed on this server — log in as root instead.",
+    };
+  }
+  if (SUDO_WRONG_PASSWORD_RE.test(clean)) {
+    return { needsPassword: true, message: "Incorrect sudo password." };
+  }
+  if (SUDO_NOT_ALLOWED_RE.test(clean)) {
+    return {
+      needsPassword: false,
+      message: firstLine || "This account is not allowed to use sudo on this server.",
+    };
+  }
+  if (SUDO_NEEDS_PASSWORD_RE.test(clean)) {
+    return { needsPassword: true, message: "" };
+  }
+  if (!clean) {
+    // No diagnostics at all: with no password yet this is usually `sudo -n`
+    // refusing a password-protected account. Once a password was tried, stop
+    // instead of trapping the user in an endless prompt loop.
+    return passwordGiven
+      ? { needsPassword: false, message: "sudo did not grant root access on this server." }
+      : { needsPassword: true, message: "" };
+  }
+  // Unrecognised sudo output: still let the user try their password (some sudo
+  // builds and wrappers only print a generic error), but show the host's message
+  // if that password attempt fails too.
+  return passwordGiven
+    ? { needsPassword: false, message: firstLine }
+    : { needsPassword: true, message: "" };
+}
+
 export const PASSWORD_PROMPT_RE = /(?:password|passphrase|passcode)[^\r\n]{0,60}:\s*$/i;
 export const CONFIRM_PROMPT_RE = /\[(?:Y\/n|y\/N|yes\/no|Y\/N)\]\s*\??\s*$/;
 

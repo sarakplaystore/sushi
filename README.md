@@ -173,7 +173,8 @@ profiles into one entry per machine + account**, everywhere hosts are listed, an
 each entry a single URL:
 
 - **Sidebar and launchpad**: one row per machine, with `SSH`/`SFTP`/`RDP` badges for
-  every way in and one click for each (a host saved only for SSH still offers the SFTP
+  every way in; **double-click a row** to open it (a single click just selects it), or
+  use the per-protocol action buttons (a host saved only for SSH still offers the SFTP
   action, and a desktop through the derived RDP companion on 3389). Search and the
   protocol filter work on the merged entries, so “SSH” lists an SFTP-saved host too.
 - **All hosts** — the **All hosts** tab in the workspace header (or the `/hosts` URL)

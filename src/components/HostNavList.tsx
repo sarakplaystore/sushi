@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   CopyPlus,
   Folder,
@@ -72,6 +72,7 @@ export function HostNavList({
 }: HostNavListProps) {
   const localSearchRef = useRef<HTMLInputElement | null>(null);
   const inputRef = searchInputRef ?? localSearchRef;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const filtered = useMemo(
     () => filterUnifiedHosts(filterUnifiedHostsByProtocol(hosts, protocolFilter), search),
@@ -198,6 +199,8 @@ export function HostNavList({
                   key={entry.id}
                   entry={entry}
                   roomy={roomy}
+                  selected={selectedId === entry.id}
+                  onSelect={() => setSelectedId(entry.id)}
                   onOpen={onOpen}
                   onEdit={onEdit}
                   activeProtocols={new Set(
@@ -222,6 +225,8 @@ export function HostNavList({
 function HostRow({
   entry,
   roomy,
+  selected,
+  onSelect,
   onOpen,
   onEdit,
   activeProtocols,
@@ -230,6 +235,8 @@ function HostRow({
 }: {
   entry: UnifiedHost;
   roomy: boolean;
+  selected: boolean;
+  onSelect: () => void;
   onOpen: HostNavListProps["onOpen"];
   onEdit: HostNavListProps["onEdit"];
   activeProtocols: Set<ProtocolType>;
@@ -269,13 +276,23 @@ function HostRow({
         if (folderName?.trim()) onCreateFolder([source, entry], folderName.trim());
       }}
       title={onCreateFolder ? "Drag onto another host to create a folder" : undefined}
-      className="group flex min-w-0 items-center gap-1 rounded-xl px-2 py-1.5 transition hover:bg-white/[0.06]"
+      className={`group flex min-w-0 items-center gap-1 rounded-xl px-2 py-1.5 transition ${
+        selected
+          ? "bg-white/[0.10] ring-1 ring-white/15"
+          : "hover:bg-white/[0.06]"
+      }`}
     >
       <button
         type="button"
-        onClick={() => onOpen(entry)}
+        onClick={(event) => {
+          onSelect();
+          // Keyboard activation reports detail === 0; a single pointer click
+          // only selects the row so a stray click never opens a session.
+          if (event.detail === 0) onOpen(entry);
+        }}
+        onDoubleClick={() => onOpen(entry)}
         className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-        title={`${entry.username}@${entry.host} — ${protocols.join(" / ").toUpperCase()}`}
+        title={`${entry.username}@${entry.host} — ${protocols.join(" / ").toUpperCase()} (double-click to open)`}
       >
         <span
           className={`flex shrink-0 items-center justify-center rounded-lg bg-white/[0.04] ${

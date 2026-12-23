@@ -1153,21 +1153,42 @@ def allow_firewall_port(port: int) -> None:
     """
     if os.name != "posix":
         return
-    sudo = [] if hasattr(os, "geteuid") and os.geteuid() == 0 else ["sudo", "-n"]
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        sudo: list[str] = []
+    else:
+        has_tty = sys.stdin.isatty()
+        if not has_tty:
+            try:
+                with open("/dev/tty", "r", encoding="utf-8", errors="replace"):
+                    has_tty = True
+            except OSError:
+                pass
+        # Prompt for the sudo password when a terminal exists (Oracle Cloud
+        # Ubuntu's default user needs one); never block in an unattended run.
+        sudo = ["sudo"] if has_tty else ["sudo", "-n"]
 
     def captured(cmd: list[str]) -> str:
+        interactive = "-n" not in cmd
         try:
-            return subprocess.run(
-                cmd, capture_output=True, text=True, timeout=8
-            ).stdout
+            # Keep sudo's password prompt visible on stderr when interactive.
+            result = subprocess.run(
+                cmd, stdout=subprocess.PIPE,
+                stderr=None if interactive else subprocess.PIPE,
+                text=True, timeout=60 if interactive else 8,
+            )
+            return result.stdout or ""
         except (OSError, subprocess.SubprocessError):
             return ""
 
     def quiet(cmd: list[str]) -> bool:
+        interactive = "-n" not in cmd
         try:
-            return subprocess.run(
-                cmd, capture_output=True, text=True, timeout=8
-            ).returncode == 0
+            result = subprocess.run(
+                cmd, stdout=subprocess.PIPE,
+                stderr=None if interactive else subprocess.PIPE,
+                text=True, timeout=60 if interactive else 8,
+            )
+            return result.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -1217,6 +1238,29 @@ def allow_firewall_port(port: int) -> None:
                     )
 
 
+def is_oracle_cloud() -> bool:
+    """Best-effort detection of an Oracle Cloud VM (DMI / OCI metadata)."""
+    for name in ("/sys/class/dmi/id/product_name", "/sys/class/dmi/id/sys_vendor"):
+        try:
+            with open(name, encoding="utf-8", errors="replace") as handle:
+                if "oracle" in handle.read().lower():
+                    return True
+        except OSError:
+            pass
+    if os.path.isfile("/etc/oci-hostname.conf"):
+        return True
+    try:
+        request = urllib.request.Request(
+            "http://169.254.169.254/opc/v2/instance/",
+            headers={"Authorization": "Bearer Oracle"},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=2):
+            return True
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
+        return False
+
+
 def verify_public_access(args: argparse.Namespace) -> None:
     """Open the OS firewall and check the public URL that was just printed."""
     allow_firewall_port(args.port)
@@ -1231,19 +1275,48 @@ def verify_public_access(args: argparse.Namespace) -> None:
                 return
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
         pass
+    detected = detect_public_ip()
+    ssh_user = (
+        os.environ.get("SUDO_USER")
+        or os.environ.get("USER")
+        or os.environ.get("LOGNAME")
+        or "ubuntu"
+    )
     warn(
         f"Could not reach {public_url} from this host — if your browser cannot open it, "
-        f"a firewall is blocking TCP {args.port}:"
+        f"a firewall is blocking TCP {args.port}."
     )
-    print(
-        f"  Cloud firewall: allow inbound TCP {args.port} (Oracle Cloud VCN Security List / NSG, "
-        "AWS security group, GCP firewall, ...)."
-    )
-    print(f"  OS firewall:    {firewall_hint(args.port)}")
-    print(
-        "  Oracle Cloud Ubuntu images block custom ports with iptables by default even "
-        "when the VCN allows them."
-    )
+    if detected:
+        print()
+        print("  Open it right now over SSH (port 22 is already allowed — no firewall changes):")
+        print(
+            f"    On your computer:  ssh -N -L {args.port}:127.0.0.1:{args.port} "
+            f"{ssh_user}@{detected}"
+        )
+        print(f"    Then in Safari:    http://localhost:{args.port}")
+        print()
+    print(f"  To expose the public link directly, allow inbound TCP {args.port} in BOTH layers:")
+    if is_oracle_cloud():
+        print(
+            "    • Oracle Cloud Console → Networking → Virtual cloud networks → your VCN "
+            "→ Security Lists (or Network Security Groups) → Add Ingress Rule:"
+        )
+        print(
+            f"      Source CIDR 0.0.0.0/0, IP Protocol TCP, Destination Port Range {args.port}, "
+            "Stateless off."
+        )
+        print(
+            "    • OS firewall (Oracle Ubuntu images also block custom ports with iptables):"
+        )
+        print(
+            f"      sudo iptables -I INPUT -p tcp --dport {args.port} -j ACCEPT "
+            "&& sudo netfilter-persistent save"
+        )
+    else:
+        print(
+            f"    • Cloud firewall: allow inbound TCP {args.port} (security list / NSG / security group)."
+        )
+        print(f"    • OS firewall:    {firewall_hint(args.port)}")
 
 
 def print_summary(args: argparse.Namespace, target: str, pid: str | None = None, docker: bool = False) -> None:

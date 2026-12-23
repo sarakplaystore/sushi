@@ -779,20 +779,27 @@ esac''')
             "iptables -I INPUT -p tcp --dport 1112 -j ACCEPT", self.log.read_text()
         )
 
-    def test_unreachable_public_url_prints_firewall_guidance(self):
+    def test_unreachable_public_url_offers_ssh_tunnel_and_oracle_steps(self):
         import argparse
         args = argparse.Namespace(host="0.0.0.0", port=1112)
         stdout = io.StringIO()
         with unittest.mock.patch.object(self.install, "allow_firewall_port"), \
              unittest.mock.patch.object(self.install, "summary_links",
                                         lambda a: ("http://localhost:1112", "http://203.0.113.7:1112", None)), \
+             unittest.mock.patch.object(self.install, "detect_public_ip",
+                                        lambda: "203.0.113.7"), \
+             unittest.mock.patch.object(self.install, "is_oracle_cloud", lambda: True), \
+             unittest.mock.patch.dict(os.environ, {"SUDO_USER": "ubuntu"}, clear=False), \
              unittest.mock.patch.object(self.install.urllib.request, "build_opener",
                                         side_effect=OSError("network unreachable")), \
              unittest.mock.patch.object(self.install.sys, "stdout", stdout):
             self.install.verify_public_access(args)
         out = stdout.getvalue()
         self.assertIn("Could not reach http://203.0.113.7:1112", out)
-        self.assertIn("Oracle Cloud VCN Security List", out)
+        self.assertIn("ssh -N -L 1112:127.0.0.1:1112 ubuntu@203.0.113.7", out)
+        self.assertIn("http://localhost:1112", out)
+        self.assertIn("Oracle Cloud Console", out)
+        self.assertIn("Add Ingress Rule", out)
         self.assertIn("iptables -I INPUT -p tcp --dport 1112 -j ACCEPT", out)
 
 

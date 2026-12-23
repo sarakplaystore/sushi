@@ -70,6 +70,8 @@ assert.ok(!list.includes("ArrowLeftRight"), "row does not render the ArrowLeftRi
 assert.match(list, /onOpen\(entry, "rdp"\)/, "RDP action per row");
 assert.match(list, /onOpen\(entry, "sftp"\)/, "SFTP action per row");
 assert.ok(!list.includes('onOpen(entry, "ssh")'), "redundant SSH icon button is removed from host row");
+assert.match(list, /onDoubleClick=\{\(\) => onOpen\(entry\)\}/, "double-click opens a host row");
+assert.doesNotMatch(list, /onClick=\{\(\) => onOpen\(entry\)\}/, "a single click does not open a host row");
 assert.ok(!list.includes("Trash2"), "inline Trash2 delete button is removed from host row");
 assert.ok(!workspace.includes("Trash2"), "inline Trash2 delete button is removed from saved host cards");
 assert.match(list, /machineHasManyProfiles/, "merged row edit tooltip notes multi-protocol machines");

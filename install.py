@@ -478,15 +478,20 @@ def download_source(target: str, branch: str, ref: str | None, upgrade: bool = F
                     text=True,
                 ).stdout
                 if current != branch or changes:
-                    fail(
+                    # Do not kill an upgrade over local changes (they may be the
+                    # user's own edits or leftovers from an earlier run): reuse
+                    # the checkout as-is and only skip the pull.
+                    warn(
                         f"Checkout is not a clean {branch} branch; "
-                        "commit or stash changes and rerun with --upgrade.",
+                        "using the local copy without pulling. Review it before upgrading."
                     )
+                    for line in changes.splitlines()[:10]:
+                        print(f"    {line}", file=sys.stderr)
+                    return
                 step(f"Pulling the latest Sushi ({branch})…")
                 if subprocess.run([git, "-C", target, "pull", "--ff-only"], cwd=target).returncode != 0:
-                    fail(
-                        "Could not pull the latest Sushi — fix conflicts and rerun with --upgrade.",
-                    )
+                    warn("Could not git pull — continuing with the local copy")
+                    return
                 ok("Pulled the latest Sushi")
         return
 

@@ -863,13 +863,17 @@ fn download_source(config: &Config, target: &Path) {
             )
             .unwrap_or_default();
             if branch.trim() != config.branch || !changes.trim().is_empty() {
-                fail(
-                    &format!(
-                        "Checkout is not a clean {} branch; commit or stash changes and rerun with --upgrade.",
-                        config.branch
-                    ),
-                    None,
-                );
+                // Do not kill an upgrade over local changes (they may be the
+                // user's own edits or leftovers from an earlier run): reuse the
+                // checkout as-is and only skip the pull.
+                warn(&format!(
+                    "Checkout is not a clean {} branch; using the local copy without pulling. Review it before upgrading.",
+                    config.branch
+                ));
+                for line in changes.lines().take(10) {
+                    eprintln!("    {line}");
+                }
+                return;
             }
             step(&format!("Pulling the latest Sushi ({})…", config.branch));
             if !run_stream(
@@ -878,10 +882,8 @@ fn download_source(config: &Config, target: &Path) {
                 Some(target),
                 &[],
             ) {
-                fail(
-                    "Could not pull the latest Sushi — fix conflicts and rerun with --upgrade.",
-                    None,
-                );
+                warn("Could not git pull — continuing with the local copy");
+                return;
             }
             ok("Pulled the latest Sushi");
         } else if config.upgrade {

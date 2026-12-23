@@ -736,6 +736,55 @@ class SummaryLinkTest(unittest.TestCase):
         self.assertNotIn("Local:", out)
 
 
+class DirtyCheckoutUpgradeTest(unittest.TestCase):
+    """Reusing a locally modified checkout must not kill --upgrade."""
+
+    def setUp(self):
+        self.install = load_installer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.target = self.root / "sushi"
+        (self.target / ".git").mkdir(parents=True)
+        (self.target / "package.json").write_text('{"name":"sushi"}')
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.log = self.root / "calls.log"
+        self.fake_git()
+        self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                    "TEST_LOG": str(self.log), "TEST_CHANGES": " M .env\n M src/app/page.tsx"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake_git(self):
+        (self.bin / "git").write_text('''#!/bin/sh
+printf 'git %s\\n' "$*" >> "$TEST_LOG"
+case "$*" in
+  *branch*) echo main ;;
+  *status*) printf '%s' "$TEST_CHANGES" ;;
+esac
+''')
+        (self.bin / "git").chmod(0o755)
+
+    def test_dirty_checkout_warns_and_keeps_local_copy(self):
+        stdout = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, self.env), \
+             unittest.mock.patch.object(self.install.sys, "stdout", stdout):
+            self.install.download_source(str(self.target), "main", None, upgrade=True)
+        out = stdout.getvalue()
+        self.assertIn("Reusing the existing checkout", out)
+        self.assertIn("using the local copy without pulling", out)
+        self.assertNotIn("git pull", self.log.read_text())
+
+    def test_clean_checkout_still_pulls(self):
+        self.env["TEST_CHANGES"] = ""
+        with unittest.mock.patch.dict(os.environ, self.env), \
+             unittest.mock.patch.object(self.install.sys, "stdout", io.StringIO()):
+            self.install.download_source(str(self.target), "main", None, upgrade=True)
+        self.assertIn("-C", self.log.read_text())
+        self.assertIn("pull --ff-only", self.log.read_text())
+
+
 class FirewallAccessTest(unittest.TestCase):
     """The Python installer opens the OS firewall and diagnoses blocked public URLs."""
 

@@ -131,6 +131,11 @@ assert.match(py, /def allow_firewall_port/, "Python installer opens the host fir
 assert.match(py, /def verify_public_access/, "Python installer diagnoses blocked public URLs");
 assert.match(py, /ssh -N -L \{args\.port\}:127\.0\.0\.1:\{args\.port\}/, "Python installer offers an SSH tunnel");
 assert.match(py, /def is_oracle_cloud/, "Python installer detects Oracle Cloud");
+assert.match(
+  py,
+  /Checkout is not a clean \{branch\} branch; "\s*"using the local copy without pulling/,
+  "Python upgrade reuses a locally modified checkout instead of failing"
+);
 const shHelp = run("bash", ["scripts/install-vps.sh", "--help"]);
 assert.ok(shHelp.includes("--prebuilt") && shHelp.includes("--https"), "--help shows real options");
 assert.ok(shHelp.includes("--domain") && shHelp.includes("--no-domain"), "shell --help documents the domain options");
@@ -164,6 +169,15 @@ assert.match(rs, /fn allow_firewall_port/, "the Rust installer opens the host fi
 assert.match(rs, /fn verify_public_access/, "the Rust installer diagnoses blocked public URLs");
 assert.match(rs, /ssh -N -L \{port\}:127\.0\.0\.1:\{port\}/, "the Rust installer offers an SSH tunnel");
 assert.match(rs, /fn is_oracle_cloud/, "the Rust installer detects Oracle Cloud");
+assert.match(
+  rs,
+  /Checkout is not a clean \{\} branch; using the local copy without pulling/,
+  "the Rust upgrade reuses a locally modified checkout instead of failing"
+);
+assert.ok(
+  !rs.includes("commit or stash changes and rerun with --upgrade"),
+  "the Rust installer no longer tells you to rerun --upgrade on a dirty checkout"
+);
 // When a Rust compiler is available, prove the single file really compiles and
 // runs; environments without rustc still get the source assertions above.
 if (spawnSync("rustc", ["--version"], { encoding: "utf8" }).status === 0) {

@@ -1247,15 +1247,69 @@ fn detect_public_ip() -> Option<String> {
     }
 }
 
+fn run_firewall_cmd(script: &str, interactive: bool) -> Option<String> {
+    let mut command = Command::new("sh");
+    command.args(["-c", script]);
+    command.stdout(Stdio::piped());
+    command.stdin(if interactive {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    });
+    // Keep sudo's password prompt visible when running interactively.
+    command.stderr(if interactive {
+        Stdio::inherit()
+    } else {
+        Stdio::piped()
+    });
+    let output = command.spawn().ok()?.wait_with_output().ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+fn is_oracle_cloud() -> bool {
+    for path in [
+        "/sys/class/dmi/id/product_name",
+        "/sys/class/dmi/id/sys_vendor",
+        "/etc/oci-hostname.conf",
+    ] {
+        if let Ok(content) = fs::read_to_string(path) {
+            if content.to_lowercase().contains("oracle") || path == "/etc/oci-hostname.conf" {
+                return true;
+            }
+        }
+    }
+    run_capture(
+        "curl",
+        &[
+            "-fsS",
+            "-m",
+            "2",
+            "-H",
+            "Authorization: Bearer Oracle",
+            "http://169.254.169.254/opc/v2/instance/",
+        ],
+        None,
+    )
+    .is_some()
+}
+
 /// Best-effort: allow inbound TCP `port` in the host firewall (never fatal).
 /// Cloud provider firewalls (Oracle Cloud VCN / NSG, AWS security groups, ...)
 /// live outside the VPS and are explained separately.
 fn allow_firewall_port(port: u16) {
+    let interactive = run_capture("sh", &["-c", "[ -t 0 ] || [ -r /dev/tty ]"], None).is_some();
     let sudo = match run_capture("id", &["-u"], None) {
         Some(uid) if uid.trim() == "0" => "",
+        // Prompt for the sudo password when a terminal exists (Oracle Cloud
+        // Ubuntu's default user needs one); never block in an unattended run.
+        _ if interactive => "sudo ",
         _ => "sudo -n ",
     };
-    let sh = |script: &str| run_capture("sh", &["-c", script], None);
+    let sh = |script: &str| run_firewall_cmd(script, interactive);
 
     if sh(&format!("{sudo}ufw status 2>/dev/null"))
         .map(|status| status.to_lowercase().contains("status: active"))
@@ -1343,12 +1397,31 @@ fn verify_public_access(config: &Config, port: u16) {
         ok(&format!("Public link answered from this host: http://{detected}:{port}"));
         return;
     }
+    let ssh_user = env::var("SUDO_USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("USER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| env::var("LOGNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "ubuntu".to_string());
     warn(&format!(
-        "Could not reach http://{detected}:{port} from this host — if your browser cannot open it, a firewall is blocking TCP {port}:"
+        "Could not reach http://{detected}:{port} from this host — if your browser cannot open it, a firewall is blocking TCP {port}."
     ));
-    println!("  Cloud firewall: allow inbound TCP {port} (Oracle Cloud VCN Security List / NSG, AWS security group, GCP firewall, ...).");
-    println!("  OS firewall:    sudo ufw allow {port}/tcp  |  sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload  |  sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT");
-    println!("  Oracle Cloud Ubuntu images block custom ports with iptables by default even when the VCN allows them.");
+    println!();
+    println!("  Open it right now over SSH (port 22 is already allowed — no firewall changes):");
+    println!("    On your computer:  ssh -N -L {port}:127.0.0.1:{port} {ssh_user}@{detected}");
+    println!("    Then in Safari:    http://localhost:{port}");
+    println!();
+    println!("  To expose the public link directly, allow inbound TCP {port} in BOTH layers:");
+    if is_oracle_cloud() {
+        println!("    • Oracle Cloud Console → Networking → Virtual cloud networks → your VCN");
+        println!("      → Security Lists (or Network Security Groups) → Add Ingress Rule:");
+        println!("      Source CIDR 0.0.0.0/0, IP Protocol TCP, Destination Port Range {port}, Stateless off.");
+        println!("    • OS firewall (Oracle Ubuntu images also block custom ports with iptables):");
+        println!("      sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT && sudo netfilter-persistent save");
+    } else {
+        println!("    • Cloud firewall: allow inbound TCP {port} (security list / NSG / security group).");
+        println!("    • OS firewall:    sudo ufw allow {port}/tcp  |  sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload  |  sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT");
+    }
 }
 
 fn print_summary(config: &Config, target: &Path, port: u16, data_dir: &Path, pid: Option<u32>) {

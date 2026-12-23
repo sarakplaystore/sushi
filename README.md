@@ -31,20 +31,36 @@ use HTTPS before exposing Sushi publicly.
 **If the installer says Sushi is up but Safari/Chrome says "Can't Connect to the
 Server"**: the health check only proves `127.0.0.1:<port>` works. The installer
 tries to open TCP `<port>` in the host firewall (`ufw`, `firewalld`, `iptables`)
-and then probes the public URL, warning you if it cannot be reached. Cloud
-providers have a *second* firewall outside the VPS that Sushi cannot change:
-on **Oracle Cloud**, allow inbound TCP `<port>` in the VCN **Security List /
-Network Security Group** *and* in Ubuntu's `iptables` (Oracle images block
-custom ports by default):
+and then probes the public URL, warning you if it cannot be reached.
+
+If the port is blocked by your provider's cloud firewall (which cannot be
+changed from inside the VPS), you can open Sushi **right now over SSH** — no
+firewall changes needed, because SSH port 22 is already allowed:
 
 ```bash
-sudo iptables -I INPUT -p tcp --dport 3000 -j ACCEPT   # replace 3000 with your chosen port
-sudo netfilter-persistent save                          # if available, to keep it after reboot
+# On your Mac/PC (replace ubuntu and 193.123.115.76 with your SSH user and VPS IP):
+ssh -N -L 1112:127.0.0.1:1112 ubuntu@193.123.115.76
+# Then open http://localhost:1112 in Safari
 ```
 
-On other providers, open the port in the security group / cloud firewall (AWS,
-GCP, Hetzner, Vultr, DigitalOcean), or equivalent OS commands
-(`sudo ufw allow 3000/tcp`, `sudo firewall-cmd --permanent --add-port=3000/tcp && sudo firewall-cmd --reload`).
+To expose `http://<public-ip>:<port>` directly instead, open the port in **both**
+layers:
+
+1. **Cloud firewall** — on **Oracle Cloud** (default VCN security list allows
+   only TCP 22): *Console → Networking → Virtual cloud networks → your VCN →
+   Security Lists (or Network Security Groups) → Add Ingress Rule*: Source CIDR
+   `0.0.0.0/0`, IP Protocol `TCP`, Destination Port Range `<port>`, Stateless
+   off. On AWS/GCP/Hetzner/Vultr/DigitalOcean, add `<port>` to the security
+   group / cloud firewall.
+2. **OS firewall** — Oracle Ubuntu images also block custom ports with iptables
+   even when the VCN allows them:
+
+```bash
+sudo iptables -I INPUT -p tcp --dport 1112 -j ACCEPT   # replace 1112 with your chosen port
+sudo netfilter-persistent save                          # keep it after reboot
+# Other distros: sudo ufw allow 1112/tcp
+#                sudo firewall-cmd --permanent --add-port=1112/tcp && sudo firewall-cmd --reload
+```
 
 ### Uninstall from a VPS
 

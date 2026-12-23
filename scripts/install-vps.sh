@@ -654,17 +654,24 @@ check_domain_dns() {
 # firewalls (Oracle Cloud VCN / NSG, AWS security groups, ...) live outside the
 # VPS and are explained separately; a firewall error never fails the install.
 open_firewall_port() {
-  local port="$1" sudo_cmd="" rules policy=""
+  local port="$1" sudo_cmd="" sudo_err="/dev/null" rules policy="" tty_input=""
   if [ "$(id -u)" -eq 0 ]; then sudo_cmd=""
-  elif have sudo; then sudo_cmd="sudo -n"
+  elif have sudo; then
+    # Prompt for the sudo password when a terminal is available (Oracle Cloud
+    # Ubuntu's default user needs one); never block in an unattended run.
+    if [ -t 0 ]; then tty_input=/dev/stdin
+    elif ( : </dev/tty ) 2>/dev/null; then tty_input=/dev/tty
+    fi
+    if [ -n "$tty_input" ]; then sudo_cmd="sudo"; sudo_err="/dev/stderr"
+    else sudo_cmd="sudo -n"; fi
   else
     warn "No sudo access — allow inbound TCP $port in your OS firewall manually."
     return 0
   fi
 
-  if have ufw && $sudo_cmd ufw status 2>/dev/null | grep -qi '^Status: active'; then
-    if ! $sudo_cmd ufw status 2>/dev/null | grep -Eq "(${port}/tcp|${port})[[:space:]]+ALLOW IN"; then
-      if $sudo_cmd ufw allow "${port}/tcp" >/dev/null 2>&1; then
+  if have ufw && $sudo_cmd ufw status 2>"$sudo_err" | grep -qi '^Status: active'; then
+    if ! $sudo_cmd ufw status 2>"$sudo_err" | grep -Eq "(${port}/tcp|${port})[[:space:]]+ALLOW IN"; then
+      if $sudo_cmd ufw allow "${port}/tcp" >/dev/null 2>"$sudo_err"; then
         ok "UFW: allowed inbound TCP $port"
       else
         warn "UFW: could not allow TCP $port (run: sudo ufw allow ${port}/tcp)"
@@ -673,9 +680,9 @@ open_firewall_port() {
     return 0
   fi
 
-  if have firewall-cmd && $sudo_cmd firewall-cmd --state 2>/dev/null | grep -qi '^running'; then
-    if $sudo_cmd firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 &&
-       $sudo_cmd firewall-cmd --reload >/dev/null 2>&1; then
+  if have firewall-cmd && $sudo_cmd firewall-cmd --state 2>"$sudo_err" | grep -qi '^running'; then
+    if $sudo_cmd firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>"$sudo_err" &&
+       $sudo_cmd firewall-cmd --reload >/dev/null 2>"$sudo_err"; then
       ok "firewalld: allowed inbound TCP $port"
     else
       warn "firewalld: could not allow TCP $port (run: sudo firewall-cmd --permanent --add-port=${port}/tcp && sudo firewall-cmd --reload)"
@@ -684,18 +691,18 @@ open_firewall_port() {
   fi
 
   if have iptables; then
-    rules="$($sudo_cmd iptables -S INPUT 2>/dev/null || true)"
+    rules="$($sudo_cmd iptables -S INPUT 2>"$sudo_err" || true)"
     policy="$(printf '%s\n' "$rules" | awk '$1 == "-P" { print $3 }' || true)"
     if [ "$policy" = "DROP" ] || [ "$policy" = "REJECT" ] ||
        printf '%s\n' "$rules" | grep -Eq '^-A INPUT .*(-j DROP|-j REJECT)'; then
-      if ! $sudo_cmd iptables -C INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
-        if $sudo_cmd iptables -I INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+      if ! $sudo_cmd iptables -C INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>"$sudo_err"; then
+        if $sudo_cmd iptables -I INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>"$sudo_err"; then
           ok "iptables: allowed inbound TCP $port"
           # Persist across reboot when the distro provides a save helper.
           if have netfilter-persistent; then
-            $sudo_cmd netfilter-persistent save >/dev/null 2>&1 || true
+            $sudo_cmd netfilter-persistent save >/dev/null 2>"$sudo_err" || true
           elif [ -d /etc/iptables ]; then
-            $sudo_cmd sh -c 'iptables-save > /etc/iptables/rules.v4' >/dev/null 2>&1 || true
+            $sudo_cmd sh -c 'iptables-save > /etc/iptables/rules.v4' >/dev/null 2>"$sudo_err" || true
           fi
         else
           warn "iptables: could not allow TCP $port (run: sudo iptables -I INPUT -p tcp --dport ${port} -j ACCEPT)"
@@ -706,19 +713,43 @@ open_firewall_port() {
   fi
 }
 
+is_oracle_cloud() {
+  local dmi=""
+  dmi="$(cat /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
+  printf '%s' "$dmi" | grep -qi 'oracle' && return 0
+  [ -f /etc/oci-hostname.conf ] && return 0
+  have curl && curl -fsS -m 2 -H 'Authorization: Bearer Oracle' \
+    'http://169.254.169.254/opc/v2/instance/' >/dev/null 2>&1
+}
+
 # The health check only proves localhost works. Also try the printed public URL
-# so a blocked cloud/OS firewall is called out before the user opens a browser.
+# so a blocked cloud/OS firewall is called out with a way in that needs no
+# console changes (an SSH tunnel on port 22) before the user opens a browser.
 check_public_access() {
   [ -n "$PUBLIC_ADDR" ] && [ "$PUBLIC_ADDR_PRIVATE" -eq 0 ] || return 0
-  local url="http://${PUBLIC_ADDR}:${PORT}/api/system/capabilities"
+  local url="http://${PUBLIC_ADDR}:${PORT}/api/system/capabilities" ssh_user
   if curl -fsS -m 5 --noproxy '*' "$url" >/dev/null 2>&1; then
     ok "Public link answered from this host: http://${PUBLIC_ADDR}:${PORT}"
     return 0
   fi
-  warn "Could not reach http://${PUBLIC_ADDR}:${PORT} from this host — if your browser cannot open it, a firewall is blocking TCP ${PORT}:"
-  echo "        • Cloud firewall: allow inbound TCP ${PORT} (Oracle Cloud VCN Security List / NSG, AWS security group, GCP firewall, ...)."
-  echo "        • OS firewall:    sudo ufw allow ${PORT}/tcp  |  sudo firewall-cmd --permanent --add-port=${PORT}/tcp && sudo firewall-cmd --reload  |  sudo iptables -I INPUT -p tcp --dport ${PORT} -j ACCEPT"
-  echo "        • Oracle Cloud Ubuntu images block custom ports with iptables by default even when the VCN allows them."
+  ssh_user="${SUDO_USER:-$(id -un 2>/dev/null || echo ubuntu)}"
+  warn "Could not reach http://${PUBLIC_ADDR}:${PORT} from this host — if your browser cannot open it, a firewall is blocking TCP ${PORT}."
+  echo
+  echo "  Open it right now over SSH (port 22 is already allowed — no firewall changes):"
+  echo "    On your computer:  ssh -N -L ${PORT}:127.0.0.1:${PORT} ${ssh_user}@${PUBLIC_ADDR}"
+  echo "    Then in Safari:    http://localhost:${PORT}"
+  echo
+  echo "  To expose the public link directly, allow inbound TCP ${PORT} in BOTH layers:"
+  if is_oracle_cloud; then
+    echo "    • Oracle Cloud Console → Networking → Virtual cloud networks → your VCN"
+    echo "      → Security Lists (or Network Security Groups) → Add Ingress Rule:"
+    echo "      Source CIDR 0.0.0.0/0, IP Protocol TCP, Destination Port Range ${PORT}, Stateless off."
+    echo "    • OS firewall (Oracle Ubuntu images also block custom ports with iptables):"
+    echo "      sudo iptables -I INPUT -p tcp --dport ${PORT} -j ACCEPT && sudo netfilter-persistent save"
+  else
+    echo "    • Cloud firewall: allow inbound TCP ${PORT} (security list / NSG / security group)."
+    echo "    • OS firewall:    sudo ufw allow ${PORT}/tcp  |  sudo firewall-cmd --permanent --add-port=${PORT}/tcp && sudo firewall-cmd --reload  |  sudo iptables -I INPUT -p tcp --dport ${PORT} -j ACCEPT"
+  fi
 }
 
 # Optional domain prompt. Pressing Enter (or having no terminal) skips HTTPS and

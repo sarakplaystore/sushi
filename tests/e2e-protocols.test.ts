@@ -140,6 +140,7 @@ import {
   MENU_KEY,
   detectFullscreenMenu,
   detectInteractiveProgram,
+  interpretSudoProbeFailure,
   menuButtonKeys,
   menuSelectKeys,
   parseElevationCommand,
@@ -847,6 +848,55 @@ async function runTests() {
     assert.equal(detectInteractiveProgram("cmd || sh"), "sh");
     // full-screen pagers stay blocked even when pipe-fed
     assert.equal(detectInteractiveProgram("cmd | less"), "less");
+  }
+
+  // `sudo su` probing: hosts whose sudo -n fails silently or with unexpected
+  // wording must still ask for the user's sudo password instead of giving up.
+  {
+    assert.deepEqual(interpretSudoProbeFailure(""), {
+      needsPassword: true,
+      message: "",
+    });
+    assert.deepEqual(interpretSudoProbeFailure("sudo: a password is required"), {
+      needsPassword: true,
+      message: "",
+    });
+    assert.deepEqual(
+      interpretSudoProbeFailure("sudo: a terminal is required to read the password"),
+      { needsPassword: true, message: "" }
+    );
+    assert.deepEqual(
+      interpretSudoProbeFailure("sudo: unknown PAM error [exit 1]"),
+      { needsPassword: true, message: "" }
+    );
+    // A silent second failure after a password was tried must not loop forever.
+    assert.deepEqual(interpretSudoProbeFailure("", true), {
+      needsPassword: false,
+      message: "sudo did not grant root access on this server.",
+    });
+    assert.deepEqual(
+      interpretSudoProbeFailure("sudo: some custom error", true),
+      { needsPassword: false, message: "sudo: some custom error" }
+    );
+    assert.deepEqual(
+      interpretSudoProbeFailure("sudo: incorrect password attempt"),
+      { needsPassword: true, message: "Incorrect sudo password." }
+    );
+    assert.deepEqual(
+      interpretSudoProbeFailure("bash: sudo: command not found"),
+      {
+        needsPassword: false,
+        message: "sudo is not installed on this server — log in as root instead.",
+      }
+    );
+    assert.equal(
+      interpretSudoProbeFailure("ubuntu is not in the sudoers file. This incident will be reported.").needsPassword,
+      false
+    );
+    assert.match(
+      interpretSudoProbeFailure("ubuntu is not in the sudoers file. This incident will be reported.").message,
+      /not in the sudoers file/
+    );
   }
 
   // Serverless exec script: plain, sudo without a password, and sudo with one

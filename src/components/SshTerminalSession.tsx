@@ -76,10 +76,10 @@ import {
   CONFIRM_PROMPT_RE,
   MENU_KEY,
   PASSWORD_PROMPT_RE,
-  SUDO_NEEDS_PASSWORD_RE,
   SUDO_WRONG_PASSWORD_RE,
   detectFullscreenMenu,
   detectInteractiveProgram,
+  interpretSudoProbeFailure,
   menuButtonKeys,
   menuSelectKeys,
   parseElevationCommand,
@@ -1304,26 +1304,17 @@ export function SshTerminalSession({
           connectError: lost,
         };
       }
-      const text = probe.output || probe.httpError || "";
-      if (SUDO_WRONG_PASSWORD_RE.test(text)) {
-        return { ok: false, needsPassword: true, message: "Incorrect sudo password." };
-      }
-      if (SUDO_NEEDS_PASSWORD_RE.test(text)) {
-        return { ok: false, needsPassword: true, message: "" };
-      }
-      const firstLine =
-        text.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || probe.httpError || "";
-      if (/command not found|not found/i.test(firstLine)) {
-        return {
-          ok: false,
-          needsPassword: false,
-          message: "sudo is not installed on this server — log in as root instead.",
-        };
+      const reason = interpretSudoProbeFailure(
+        probe.output || probe.httpError || "",
+        Boolean(password)
+      );
+      if (reason.needsPassword) {
+        return { ok: false, needsPassword: true, message: reason.message };
       }
       return {
         ok: false,
         needsPassword: false,
-        message: firstLine || "sudo did not grant root access on this server.",
+        message: reason.message || "sudo did not grant root access on this server.",
       };
     },
     [execServerless]
@@ -1821,7 +1812,9 @@ export function SshTerminalSession({
       if (probe.needsPassword) {
         if (known) {
           sudoPasswordRef.current = null;
-          term.writeln("\r\n\x1b[31mIncorrect sudo password.\x1b[0m");
+          term.writeln(
+            `\r\n\x1b[31m${probe.message || "Incorrect sudo password."}\x1b[0m`
+          );
         }
         askSudoPassword(term, { action: "enter-root" });
         return "prompting";

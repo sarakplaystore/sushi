@@ -488,9 +488,12 @@ recommendation (prebuilt when Docker works, otherwise Node.js) and prints a note
 instead of blocking. **Option 4 (`--rust`)** is the Rust installer: it installs
 `rustc` with rustup when missing (minimal, user-level profile), compiles the
 single-file, standard-library-only [`install.rs`](install.rs), and that program
-then downloads the source, runs `npm ci` + `npm run build`, starts Sushi and
-health-checks it — the same source install as option 3, driven from Rust. Sushi
-itself remains a Node.js/Next.js application.
+installs Node.js 22 automatically into `~/.sushi-node` when Node.js is missing or
+outdated (no root, no preinstalled Node.js needed), then downloads the source,
+runs `npm ci` + `npm run build`, starts Sushi and health-checks it — the same
+source install as option 3, driven from Rust. Sushi itself remains a
+Node.js/Next.js application; `SUSHI_NODE_DIR` and `SUSHI_NODE_DIST` can override
+the runtime directory and download mirror.
 A third, **optional** prompt asks for a domain for HTTPS: press **Enter** to keep
 plain `http://<ip>:<port>`, or type e.g. `sushi.example.com` to add Caddy with
 automatic HTTPS (`--domain` / `--https` bypass the prompt, `--no-domain` never asks).
@@ -594,7 +597,7 @@ Docker is the primary setup; the other deployment methods remain available:
 | **Docker, prebuilt image** (fastest, no compile) | `docker run -d --name sushi -p 3000:3000 -v sushi-data:/app/data --restart unless-stopped ghcr.io/sarakplaystore/sushi:latest` | Pulls a multi-arch image (~1 min). Needs a separate `guacd` only if you want *live* RDP |
 | **Docker Compose, no clone** | `curl -fsSLO https://raw.githubusercontent.com/sarakplaystore/sushi/main/docker-compose.prebuilt.yml && docker compose -f docker-compose.prebuilt.yml up -d` | Sushi **+ guacd** from the published image |
 | **Python 3.9+** (no Docker needed) | `python3 install.py` | Cross-platform (Linux, macOS, Windows via WSL). Prompts for the web UI port, downloads the source, `npm ci`, builds, starts in the background, health-checks it and prints the server's public IP link |
-| **Rust installer** (option 4, no Docker needed) | `curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh \| bash -s -- --rust` or `python3 install.py --rust` | Installs `rustc` via rustup if missing, compiles the std-only [`install.rs`](install.rs) with `rustc --edition=2021 -O`, then that program downloads the source, `npm ci` + builds, starts Sushi in the background, health-checks it and prints the link. Sushi itself stays Node.js/Next.js. Direct use: `rustc --edition=2021 -O install.rs -o sushi-installer && ./sushi-installer` |
+| **Rust installer** (option 4, no Docker or preinstalled Node.js needed) | `curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/install-vps.sh \| bash -s -- --rust` or `python3 install.py --rust` | Installs `rustc` via rustup if missing, compiles the std-only [`install.rs`](install.rs) with `rustc --edition=2021 -O`, then that program installs Node.js 22 into `~/.sushi-node` if needed (no root), downloads the source, `npm ci` + builds, starts Sushi in the background, health-checks it and prints the link. Sushi itself stays Node.js/Next.js. Direct use: `rustc --edition=2021 -O install.rs -o sushi-installer && ./sushi-installer` |
 | **Node.js 22 only** | `git clone https://github.com/sarakplaystore/sushi.git && cd sushi && npm ci && npm run build && npm start` | The manual equivalent |
 | **Vercel** | Import the repo, add Turso/Firestore/Redis | See [Deploy to Vercel](#3-deploy-to-vercel--optional-companion-gateway-vps-railway-or-render) |
 | **Vercel + native PTY** | Vercel for the UI, Railway or Render for [`Dockerfile.gateway`](Dockerfile.gateway) | See [Deploy to Vercel](#3-deploy-to-vercel--optional-companion-gateway-vps-railway-or-render) — no server to maintain |
@@ -603,7 +606,7 @@ Useful installer flags: `--port 8080`, `--dir ~/sushi`, `--https your.domain` (a
 automatic HTTPS; `--domain your.domain` is an alias), `--no-domain` (skip the optional domain
 prompt), `--yes` (allow restarting an existing Sushi container), `--prebuilt` (pull the published image — recommended),
 `--build` (compile from source; Python: `--docker`), `--node` (no Docker: Node.js),
-`--rust` (option 4: install Rust if needed, compile and run `install.rs`),
+`--rust` (option 4: install Rust and Node.js 22 if needed, compile and run `install.rs`),
 `--upgrade` (upgrade an existing installation in place — pulls the latest image/source and restarts,
 keeping credentials and data; no prompts), and `--foreground` (Python: keep it in this terminal). The VPS installer preserves credentials and data on reruns, updating only `PORT`
 in an existing `.env`. The Compose volume is not deleted by ordinary `docker compose down`

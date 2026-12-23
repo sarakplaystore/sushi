@@ -10,11 +10,13 @@
 //     ./sushi-installer --upgrade       # upgrade an existing installation in place
 //
 // This is the same job install.py does — ask for the port, make sure Node.js 22
-// exists, download the Sushi source (git clone, falling back to the GitHub
-// tarball), `npm ci` + `npm run build`, write/update `.env`, start the server in
-// the background, health-check it and print the URL — implemented without any
-// third-party crates so a plain `rustc` can build it. Sushi itself remains a
-// Node.js/Next.js application; Rust only drives the installation.
+// is available (installing it automatically into ~/.sushi-node when missing or
+// too old, with no root required), download the Sushi source (git clone,
+// falling back to the GitHub tarball), `npm ci` + `npm run build`, write/update
+// `.env`, start the server in the background, health-check it and print the URL
+// — implemented without any third-party crates so a plain `rustc` can build it.
+// Sushi itself remains a Node.js/Next.js application; Rust drives the install
+// and provisions its Node.js runtime so you don't have to install Node.js first.
 //
 // Nothing here needs root: it installs into a directory you own (`./sushi` by
 // default) and never touches `data/` once it exists, so re-running it upgrades
@@ -37,6 +39,8 @@ use std::os::unix::process::CommandExt;
 const REPO: &str = "sarakplaystore/sushi";
 const REPO_URL: &str = "https://github.com/sarakplaystore/sushi.git";
 const MIN_NODE_MAJOR: u32 = 22;
+const NODE_MAJOR_LINE: &str = "latest-v22.x";
+const NODE_DIST_BASE: &str = "https://nodejs.org/dist";
 const HEALTH_PATH: &str = "/api/system/capabilities";
 const DEFAULT_PORT: u16 = 3000;
 
@@ -63,6 +67,9 @@ Usage: sushi-installer [options]
 
 Compile from source (no crates needed):
   rustc --edition=2021 -O install.rs -o sushi-installer
+
+Node.js 22 is installed automatically when missing or too old (no root needed).
+Override the download mirror/directory with SUSHI_NODE_DIST / SUSHI_NODE_DIR.
 ";
 
 // --------------------------------------------------------------------------- //
@@ -291,37 +298,297 @@ fn dir_is_empty(path: &Path) -> bool {
 }
 
 // --------------------------------------------------------------------------- //
-// Node.js check (the server itself is Node.js; this installer only drives it)
+// Node.js runtime (auto-installs Node.js 22 when missing or too old)
 // --------------------------------------------------------------------------- //
-fn require_node() {
-    let node = match which("node") {
-        Some(p) => p,
-        None => fail(
-            "Node.js is not installed (Sushi needs Node.js 22).",
-            Some("Install Node.js 22 from https://nodejs.org (or: curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs), then rerun the installer."),
-        ),
-    };
-    let node_string = node.to_string_lossy().to_string();
-    let version = run_capture(&node_string, &["--version"], None).unwrap_or_default();
-    let trimmed = version.trim().trim_start_matches('v');
-    let major: u32 = trimmed
+struct NodeRuntime {
+    // Some(...) when this installer downloaded its own Node.js; None when we
+    // use the Node.js already on PATH.
+    bin_dir: Option<PathBuf>,
+    path: String,
+}
+
+impl NodeRuntime {
+    fn program(&self, name: &str) -> String {
+        match &self.bin_dir {
+            Some(dir) => dir.join("bin").join(name).to_string_lossy().to_string(),
+            None => name.to_string(),
+        }
+    }
+
+    // PATH must come first for npm's `#!/usr/bin/env node` scripts.
+    fn env_vars(&self) -> Vec<(&str, &str)> {
+        let mut vars = vec![("NEXT_TELEMETRY_DISABLED", "1")];
+        if self.bin_dir.is_some() {
+            vars.push(("PATH", self.path.as_str()));
+        }
+        vars
+    }
+}
+
+fn node_major(binary: &str) -> Option<u32> {
+    let version = run_capture(binary, &["--version"], None).unwrap_or_default();
+    version
+        .trim()
+        .trim_start_matches('v')
         .split('.')
         .next()
         .and_then(|part| part.parse::<u32>().ok())
-        .unwrap_or(0);
-    if major == 0 {
+        .filter(|major| *major > 0)
+}
+
+fn fetch_url(url: &str) -> Option<String> {
+    if let Some(curl) = which("curl") {
+        if let Some(text) = run_capture(&curl.to_string_lossy(), &["-fsSL", url], None) {
+            return Some(text);
+        }
+    }
+    if let Some(wget) = which("wget") {
+        return run_capture(&wget.to_string_lossy(), &["-qO-", url], None);
+    }
+    None
+}
+
+fn download_file(url: &str, dest: &Path) -> bool {
+    let dest_str = dest.to_string_lossy().to_string();
+    if let Some(curl) = which("curl") {
+        if run_stream(&curl.to_string_lossy(), &["-fsSL", url, "-o", &dest_str], None, &[]) {
+            return true;
+        }
+    }
+    if let Some(wget) = which("wget") {
+        return run_stream(&wget.to_string_lossy(), &["-O", &dest_str, url], None, &[]);
+    }
+    false
+}
+
+fn sha256_of_file(path: &Path) -> Option<String> {
+    let file = path.to_string_lossy().to_string();
+    let output = if which("sha256sum").is_some() {
+        run_capture("sha256sum", &[&file], None)
+    } else if which("shasum").is_some() {
+        run_capture("shasum", &["-a", "256", &file], None)
+    } else {
+        None
+    }?;
+    output
+        .split_whitespace()
+        .next()
+        .map(|hex| hex.to_ascii_lowercase())
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn node_dist_platform() -> Option<String> {
+    let os = run_capture("uname", &["-s"], None)?.trim().to_string();
+    let arch = run_capture("uname", &["-m"], None)?.trim().to_string();
+    let platform = match (os.as_str(), arch.as_str()) {
+        ("Linux", "x86_64" | "amd64") => "linux-x64",
+        ("Linux", "aarch64" | "arm64") => "linux-arm64",
+        ("Linux", "armv7l" | "armv6l") => "linux-armv7l",
+        ("Darwin", "x86_64") => "darwin-x64",
+        ("Darwin", "arm64") => "darwin-arm64",
+        _ => return None,
+    };
+    Some(platform.to_string())
+}
+
+// Downloads the official Node.js 22 tarball into ~/.sushi-node (or
+// $SUSHI_NODE_DIR), verifying its SHA-256 against nodejs.org's SHASUMS256.txt.
+fn install_node_22() -> PathBuf {
+    if which("curl").is_none() && which("wget").is_none() {
         fail(
-            "Could not determine the Node.js version.",
-            Some("Check that `node --version` works, or install Node.js 22 from https://nodejs.org."),
+            "Node.js 22 is required and neither curl nor wget is available to download it.",
+            Some("Install Node.js 22 from https://nodejs.org, or install curl and rerun the installer."),
         );
     }
-    if major < MIN_NODE_MAJOR {
-        fail(
-            &format!("Node.js {trimmed} is too old — Sushi needs Node.js {MIN_NODE_MAJOR}+."),
+    let platform = match node_dist_platform() {
+        Some(p) => p,
+        None => fail(
+            "Could not detect a supported platform for the automatic Node.js 22 install.",
             Some("Install Node.js 22 from https://nodejs.org, then rerun the installer."),
+        ),
+    };
+    let dist_base = env::var("SUSHI_NODE_DIST").unwrap_or_else(|_| NODE_DIST_BASE.to_string());
+    let dist_base = dist_base.trim_end_matches('/');
+
+    step("Node.js 22 is missing or outdated — installing it automatically (no root needed)…");
+    let sums_url = format!("{dist_base}/{NODE_MAJOR_LINE}/SHASUMS256.txt");
+    let sums = match fetch_url(&sums_url) {
+        Some(text) => text,
+        None => fail(
+            &format!("Could not fetch {sums_url}."),
+            Some("Check your internet connection, or install Node.js 22 from https://nodejs.org and rerun."),
+        ),
+    };
+    let suffix = format!("-{platform}.tar.gz");
+    let entry = sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?;
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && name.starts_with("node-v22.")
+            && name.ends_with(&suffix)
+        {
+            Some((hash.to_ascii_lowercase(), name.to_string()))
+        } else {
+            None
+        }
+    });
+    let (expected, filename) = match entry {
+        Some(found) => found,
+        None => fail(
+            &format!("Could not find a Node.js 22 archive for {platform} in {sums_url}."),
+            Some("Install Node.js 22 from https://nodejs.org, then rerun the installer."),
+        ),
+    };
+    let archive_url = format!("{dist_base}/{NODE_MAJOR_LINE}/{filename}");
+
+    let tmp_root = env::temp_dir().join(format!("sushi-node-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    ensure_dir(&tmp_root, "temporary directory");
+    let archive = tmp_root.join(&filename);
+    if !download_file(&archive_url, &archive) {
+        let _ = fs::remove_dir_all(&tmp_root);
+        fail(
+            &format!("Could not download {archive_url}."),
+            Some("Check your internet connection, or install Node.js 22 from https://nodejs.org and rerun."),
         );
     }
-    ok(&format!("Node.js {trimmed}"));
+    let actual = match sha256_of_file(&archive) {
+        Some(hash) => hash,
+        None => {
+            let _ = fs::remove_dir_all(&tmp_root);
+            fail(
+                "Could not verify the Node.js archive checksum (sha256sum/shasum missing).",
+                Some("Install coreutils/busybox (sha256sum) or shasum, or install Node.js 22 from https://nodejs.org."),
+            );
+        }
+    };
+    if actual != expected {
+        let _ = fs::remove_dir_all(&tmp_root);
+        fail(
+            "The downloaded Node.js archive failed its SHA-256 checksum verification.",
+            Some("Check your network or SUSHI_NODE_DIST mirror, or install Node.js 22 from https://nodejs.org."),
+        );
+    }
+
+    let extract_dir = tmp_root.join("extract");
+    ensure_dir(&extract_dir, "temporary directory");
+    let archive_str = archive.to_string_lossy().to_string();
+    let extract_str = extract_dir.to_string_lossy().to_string();
+    let tar_ok = which("tar").map(|tar| {
+        run_stream(
+            &tar.to_string_lossy(),
+            &["-xzf", &archive_str, "-C", &extract_str],
+            None,
+            &[],
+        )
+    });
+    if tar_ok != Some(true) {
+        let _ = fs::remove_dir_all(&tmp_root);
+        fail(
+            "Could not extract the Node.js archive.",
+            Some("Install tar, or install Node.js 22 from https://nodejs.org and rerun."),
+        );
+    }
+    let unpacked = fs::read_dir(&extract_dir).ok().and_then(|mut entries| {
+        entries.find_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.is_dir() && entry.file_name().to_string_lossy().starts_with("node-v22.") {
+                Some(path)
+            } else {
+                None
+            }
+        })
+    });
+    let unpacked = match unpacked {
+        Some(path) => path,
+        None => {
+            let _ = fs::remove_dir_all(&tmp_root);
+            fail("The downloaded Node.js archive was empty.", None);
+        }
+    };
+
+    let node_dir = match env::var("SUSHI_NODE_DIR") {
+        Ok(raw) if !raw.trim().is_empty() => expand_path(raw.trim()),
+        _ => home_dir().join(".sushi-node"),
+    };
+    ensure_dir(&node_dir, "Node.js directory");
+    // Replace an older bundled runtime (but keep the directory itself).
+    if let Ok(entries) = fs::read_dir(&node_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&unpacked) {
+        for entry in entries.flatten() {
+            move_entry(&entry.path(), &node_dir.join(entry.file_name()));
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_root);
+    ok(&format!(
+        "Node.js 22 installed in {} (no root required)",
+        node_dir.display()
+    ));
+    node_dir
+}
+
+fn ensure_node() -> NodeRuntime {
+    let current_path = env::var("PATH").unwrap_or_default();
+    if let Some(node) = which("node") {
+        let node_str = node.to_string_lossy().to_string();
+        if let Some(major) = node_major(&node_str) {
+            if major >= MIN_NODE_MAJOR {
+                let version = run_capture(&node_str, &["--version"], None).unwrap_or_default();
+                ok(&format!("Node.js {}", version.trim()));
+                return NodeRuntime { bin_dir: None, path: current_path };
+            }
+            warn(&format!(
+                "Node.js {major} is too old — Sushi needs Node.js {MIN_NODE_MAJOR}+; installing Node.js 22 automatically…"
+            ));
+        } else {
+            warn("Could not determine the installed Node.js version; installing Node.js 22 automatically…");
+        }
+    } else {
+        warn("Node.js is not installed — installing Node.js 22 automatically…");
+    }
+
+    let node_dir = install_node_22();
+    let node_dir = if node_dir.is_absolute() {
+        node_dir
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(node_dir)
+    };
+    let bin = node_dir.join("bin");
+    let mut path = bin.to_string_lossy().to_string();
+    if !current_path.is_empty() {
+        path.push(':');
+        path.push_str(&current_path);
+    }
+    let runtime = NodeRuntime { bin_dir: Some(node_dir), path };
+    let node_bin = runtime.program("node");
+    match node_major(&node_bin) {
+        Some(major) if major >= MIN_NODE_MAJOR => {
+            let version = run_capture(&node_bin, &["--version"], None).unwrap_or_default();
+            ok(&format!("Node.js {} ready", version.trim()));
+        }
+        _ => fail(
+            "The installed Node.js binary is not usable.",
+            Some(&format!(
+                "Check `{} --version`, or install Node.js 22 from https://nodejs.org.",
+                node_bin
+            )),
+        ),
+    }
+    runtime
 }
 
 // --------------------------------------------------------------------------- //
@@ -515,10 +782,17 @@ fn write_env(target: &Path, port: u16) {
     }
 }
 
-fn write_install_marker(target: &Path) {
+fn write_install_marker(target: &Path, node: &NodeRuntime) {
     let dir = target.join(".sushi");
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(dir.join("install-method"), "rust\n");
+        if let Some(bin_dir) = &node.bin_dir {
+            // So later shell-based start/upgrade steps find the bundled Node.js.
+            let _ = fs::write(
+                dir.join("node-bin"),
+                format!("{}\n", bin_dir.join("bin").display()),
+            );
+        }
     }
 }
 
@@ -1075,17 +1349,18 @@ fn run(config: Config) {
 }
 
 fn run_install(config: &Config, target: &Path, port: u16) {
-    require_node();
     stop_existing(target, config);
+    let node = ensure_node();
     download_source(config, target);
 
-    let npm_env: Vec<(&str, &str)> = vec![("NEXT_TELEMETRY_DISABLED", "1")];
+    let npm_env = node.env_vars();
+    let npm = node.program("npm");
 
     if config.upgrade || config.reinstall || !target.join("node_modules").is_dir() {
         step("Installing dependencies (npm ci) — this takes a minute…");
-        if !run_stream("npm", &["ci", "--no-audit", "--no-fund"], Some(target), &npm_env) {
+        if !run_stream(&npm, &["ci", "--no-audit", "--no-fund"], Some(target), &npm_env) {
             warn("npm ci failed — retrying with npm install");
-            if !run_stream("npm", &["install", "--no-audit", "--no-fund"], Some(target), &npm_env) {
+            if !run_stream(&npm, &["install", "--no-audit", "--no-fund"], Some(target), &npm_env) {
                 fail(
                     "Could not install dependencies.",
                     Some("Check that npm can reach registry.npmjs.org."),
@@ -1098,7 +1373,7 @@ fn run_install(config: &Config, target: &Path, port: u16) {
     }
 
     step("Building the production bundle (this is the slow part, ~1–3 min)…");
-    if !run_stream("npm", &["run", "build"], Some(target), &npm_env) {
+    if !run_stream(&npm, &["run", "build"], Some(target), &npm_env) {
         fail(
             "The build failed.",
             Some("Re-run with `npm run build` inside the directory to see the full error."),
@@ -1107,12 +1382,12 @@ fn run_install(config: &Config, target: &Path, port: u16) {
     ok("Build complete");
 
     write_env(target, port);
-    write_install_marker(target);
+    write_install_marker(target, &node);
 
     if config.no_start {
         println!();
         println!("  Installed and built (not started). Directory: {}", target.display());
-        println!("  Start it with: cd {} && npm start", target.display());
+        println!("  Start it with: cd {} && {} start", target.display(), npm);
         return;
     }
 
@@ -1127,20 +1402,20 @@ fn run_install(config: &Config, target: &Path, port: u16) {
     let port_string = port.to_string();
     let data_string = data_dir.to_string_lossy().to_string();
     let host = config.host.clone();
-    let serve_env: Vec<(&str, &str)> = vec![
+    let mut serve_env: Vec<(&str, &str)> = vec![
         ("NODE_ENV", "production"),
         ("HOST", host.as_str()),
         ("PORT", port_string.as_str()),
         ("DATA_DIR", data_string.as_str()),
-        ("NEXT_TELEMETRY_DISABLED", "1"),
     ];
+    serve_env.extend(node.env_vars());
 
     if config.foreground {
         step(&format!(
             "Starting Sushi in the foreground on http://{}:{} (Ctrl+C to stop)",
             config.host, port
         ));
-        let mut command = Command::new("npm");
+        let mut command = Command::new(&npm);
         command.arg("start").current_dir(target);
         for (key, value) in &serve_env {
             command.env(key, value);
@@ -1165,7 +1440,7 @@ fn run_install(config: &Config, target: &Path, port: u16) {
     };
 
     step(&format!("Starting Sushi in the background (log: {})", log_path.display()));
-    let mut command = Command::new("npm");
+    let mut command = Command::new(&npm);
     command
         .arg("start")
         .current_dir(target)

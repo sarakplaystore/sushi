@@ -230,6 +230,22 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return out;
 }
 
+/** True when reattached PTY output ends at an idle shell prompt. */
+export function looksLikeIdleShellPrompt(replay: string): boolean {
+  const plain = replay
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r/g, "\n");
+  const lines = plain.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trimEnd();
+    if (line.trim()) {
+      return /[$#>❯➜]\s*$/.test(line) || /^[➜❯]\s+\S+$/.test(line);
+    }
+  }
+  return false;
+}
+
 /** Result of an elevation (sudo) probe. */
 type ElevationProbe = {
   ok: boolean;
@@ -467,6 +483,7 @@ export function SshTerminalSession({
     setResumeProblem(false);
     setPtyRetention("checking");
     setRetryIn(null);
+    reconnectToHomeRef.current = true;
     setConnectSeq((n) => n + 1);
   }, [tabId]);
 
@@ -732,6 +749,10 @@ export function SshTerminalSession({
   /** True while the shell is still opening: typing has nowhere to go yet. */
   const connectingRef = useRef(false);
   const cwdRef = useRef<string>(initialPath || profile.initialPath || "~");
+  /** False only for the first connect; initialPath applies only then. */
+  const initialConnectDoneRef = useRef(false);
+  /** True when the next connect is a reconnect that should return to `~`. */
+  const reconnectToHomeRef = useRef(false);
   /**
    * The serverless shell's line buffer. It carries a caret now, so ← → Home End
    * Delete edit the line being typed instead of being dropped (see line-editor.ts).
@@ -2168,6 +2189,17 @@ export function SshTerminalSession({
 
     async function initSession() {
       if (!containerRef.current) return;
+      // Manual Reconnect, failure retry and reboot reconnect start back in the
+      // login home directory; silent auto-resume of a held PTY keeps its place.
+      const reconnecting = initialConnectDoneRef.current;
+      const goHomeOnReconnect = reconnecting && reconnectToHomeRef.current;
+      reconnectToHomeRef.current = false;
+      initialConnectDoneRef.current = true;
+      const previousCwd = cwdRef.current;
+      if (goHomeOnReconnect) {
+        cwdRef.current = "~";
+        setCurrentCwd("~");
+      }
       ptyReadyRef.current = false;
       clearPtyControlTimer();
       autoRetentionAttemptedRef.current = false;
@@ -2861,11 +2893,26 @@ export function SshTerminalSession({
               setStatus("connected");
               if (msg.fingerprint) setFingerprint(msg.fingerprint);
               if (savedPty) {
-                // A bounded copy of the original PTY output; no command or cd is
-                // sent during reattachment, preserving interactive shell state.
+                // A bounded copy of the original PTY output. On reconnect, send
+                // `cd "$HOME"` only when the shell is idle at a prompt — never
+                // inject a cd into a foreground command still running there.
                 term.reset();
                 if (typeof msg.replay === "string") {
                   term.write(utf8Decoder.decode(decodeBase64Bytes(msg.replay), { stream: true }));
+                  if (goHomeOnReconnect) {
+                    const replayText = new TextDecoder("utf-8").decode(
+                      decodeBase64Bytes(msg.replay)
+                    );
+                    if (looksLikeIdleShellPrompt(replayText)) {
+                      ws.send(JSON.stringify({ type: "input", data: 'cd "$HOME"\r' }));
+                    } else {
+                      cwdRef.current = previousCwd;
+                      setCurrentCwd(previousCwd);
+                    }
+                  }
+                } else if (goHomeOnReconnect) {
+                  cwdRef.current = previousCwd;
+                  setCurrentCwd(previousCwd);
                 }
                 if (msg.share) setSharedInfo(msg.share as SharedSessionView);
               }
@@ -2885,7 +2932,7 @@ export function SshTerminalSession({
                 pendingShareRef.current = null;
                 ws.send(JSON.stringify(pendingShare));
               }
-              if (!savedPty && initialPath && initialPath !== "~") {
+              if (!savedPty && !reconnecting && initialPath && initialPath !== "~") {
                 ws.send(
                   JSON.stringify({
                     type: "input",
@@ -3150,6 +3197,9 @@ export function SshTerminalSession({
     if (retryIn === null) return;
     if (retryIn <= 0) {
       setRetryIn(null);
+      // Silent auto-resume of a held PTY keeps its working directory; retries
+      // after a failure or reboot return to the home directory.
+      reconnectToHomeRef.current = !hasCurrentSavedPty();
       setConnectSeq((n) => n + 1);
       return;
     }
@@ -3157,7 +3207,7 @@ export function SshTerminalSession({
       setRetryIn((value) => (value === null ? null : tickRetryCountdown(value)));
     }, 1000);
     return () => clearTimeout(timer);
-  }, [retryIn]);
+  }, [retryIn, hasCurrentSavedPty]);
 
   /**
    * Reconnect resumes this same terminal; it does not replace it. The saved
@@ -3168,12 +3218,15 @@ export function SshTerminalSession({
    * Ending the saved session is what "End terminal" / closing the tab does.
    * A connection that never opened has nothing saved, so for it this simply
    * retries; in serverless mode it reopens the prompt in this same tab and
-   * keeps any resumable run this tab was following.
+   * keeps any resumable run this tab was following. Reconnect returns the
+   * shell to the login home directory (`~`), unless a foreground command is
+   * still running in the reattached PTY (its cwd is kept so no input is injected).
    */
   const reconnectNow = useCallback(() => {
     // Cancel a pending auto-retry countdown; the connect sequence below
     // supersedes it (init also clears the failure card).
     setRetryIn(null);
+    reconnectToHomeRef.current = true;
     setConnectSeq((n) => n + 1);
   }, []);
 
@@ -3745,7 +3798,7 @@ export function SshTerminalSession({
             type="button"
             onClick={reconnectNow}
             className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-slate-200 transition hover:bg-white/10"
-            title="Reconnect to this same terminal session: reattaches to the saved shell when there is one instead of starting a fresh one"
+            title="Reconnect and return to the home directory (~): reattaches to the saved shell when there is one instead of starting a fresh one"
           >
             <RotateCw className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Reconnect</span>

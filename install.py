@@ -1077,6 +1077,7 @@ def install_with_node(args: argparse.Namespace, target: str) -> int:
         )
 
     print_summary(args, target, pid=str(proc.pid))
+    verify_public_access(args)
     return 0
 
 
@@ -1112,6 +1113,7 @@ def install_with_docker(args: argparse.Namespace, target: str) -> int:
     if not wait_for_health(args.port, args.timeout):
         warn("The container is running but has not answered yet — check `docker compose logs -f sushi`.")
     print_summary(args, target, docker=True)
+    verify_public_access(args)
     return 0
 
 
@@ -1132,6 +1134,116 @@ def summary_links(args: argparse.Namespace) -> tuple[str, str | None, str | None
     if is_private_ipv4(detected):
         return local_url, None, detected
     return local_url, f"http://{detected}:{args.port}", None
+
+
+def firewall_hint(port: int) -> str:
+    """Commands that open an inbound TCP port in common Linux host firewalls."""
+    return (
+        f"sudo ufw allow {port}/tcp  |  "
+        f"sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload  |  "
+        f"sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT"
+    )
+
+
+def allow_firewall_port(port: int) -> None:
+    """Best-effort: open inbound TCP `port` in the host firewall (never fatal).
+
+    Cloud provider firewalls (Oracle Cloud VCN / NSG, AWS security groups, ...)
+    are outside the VPS and cannot be changed from here.
+    """
+    if os.name != "posix":
+        return
+    sudo = [] if hasattr(os, "geteuid") and os.geteuid() == 0 else ["sudo", "-n"]
+
+    def captured(cmd: list[str]) -> str:
+        try:
+            return subprocess.run(
+                cmd, capture_output=True, text=True, timeout=8
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    def quiet(cmd: list[str]) -> bool:
+        try:
+            return subprocess.run(
+                cmd, capture_output=True, text=True, timeout=8
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    if which("ufw") and "status: active" in captured(sudo + ["ufw", "status"]).lower():
+        status = captured(sudo + ["ufw", "status"])
+        if not re.search(
+            rf"\b{port}/tcp\s+\(ALLOW IN\)|\b{port}\s+ALLOW IN", status
+        ):
+            if quiet(sudo + ["ufw", "allow", f"{port}/tcp"]):
+                ok(f"UFW: allowed inbound TCP {port}")
+            else:
+                warn(f"UFW: could not allow TCP {port}; run: sudo ufw allow {port}/tcp")
+        return
+
+    if which("firewall-cmd") and "running" in captured(sudo + ["firewall-cmd", "--state"]).lower():
+        if (
+            quiet(sudo + ["firewall-cmd", "--permanent", f"--add-port={port}/tcp"])
+            and quiet(sudo + ["firewall-cmd", "--reload"])
+        ):
+            ok(f"firewalld: allowed inbound TCP {port}")
+        else:
+            warn(
+                f"firewalld: could not allow TCP {port}; run: "
+                f"sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload"
+            )
+        return
+
+    if which("iptables"):
+        rules = captured(sudo + ["iptables", "-S", "INPUT"])
+        if rules and (
+            re.search(r"^-P INPUT (DROP|REJECT)", rules, re.M)
+            or re.search(r"^-A INPUT .*-j (DROP|REJECT)", rules, re.M)
+        ):
+            if not quiet(
+                sudo + ["iptables", "-C", "INPUT", "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"]
+            ):
+                if quiet(
+                    sudo + ["iptables", "-I", "INPUT", "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"]
+                ):
+                    ok(f"iptables: allowed inbound TCP {port}")
+                    if which("netfilter-persistent"):
+                        quiet(sudo + ["netfilter-persistent", "save"])
+                else:
+                    warn(
+                        f"iptables: could not allow TCP {port}; run: "
+                        f"sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT"
+                    )
+
+
+def verify_public_access(args: argparse.Namespace) -> None:
+    """Open the OS firewall and check the public URL that was just printed."""
+    allow_firewall_port(args.port)
+    _, public_url, _ = summary_links(args)
+    if not public_url:
+        return
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{public_url}{HEALTH_PATH}", timeout=4) as response:
+            if response.status < 500:
+                ok(f"Public link answered from this host: {public_url}")
+                return
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
+        pass
+    warn(
+        f"Could not reach {public_url} from this host — if your browser cannot open it, "
+        f"a firewall is blocking TCP {args.port}:"
+    )
+    print(
+        f"  Cloud firewall: allow inbound TCP {args.port} (Oracle Cloud VCN Security List / NSG, "
+        "AWS security group, GCP firewall, ...)."
+    )
+    print(f"  OS firewall:    {firewall_hint(args.port)}")
+    print(
+        "  Oracle Cloud Ubuntu images block custom ports with iptables by default even "
+        "when the VCN allows them."
+    )
 
 
 def print_summary(args: argparse.Namespace, target: str, pid: str | None = None, docker: bool = False) -> None:

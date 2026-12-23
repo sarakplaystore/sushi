@@ -736,5 +736,65 @@ class SummaryLinkTest(unittest.TestCase):
         self.assertNotIn("Local:", out)
 
 
+class FirewallAccessTest(unittest.TestCase):
+    """The Python installer opens the OS firewall and diagnoses blocked public URLs."""
+
+    def setUp(self):
+        self.install = load_installer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.log = self.root / "calls.log"
+        self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                    "TEST_LOG": str(self.log)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def test_ufw_active_port_is_allowed(self):
+        self.fake("ufw", '''printf 'ufw %s\\n' "$*" >> "$TEST_LOG"
+if [ "$1" = status ]; then echo "Status: active"; fi''')
+        with unittest.mock.patch.dict(os.environ, self.env), \
+             unittest.mock.patch.object(self.install.os, "geteuid", lambda: 0):
+            self.install.allow_firewall_port(1112)
+        self.assertIn("ufw allow 1112/tcp", self.log.read_text())
+
+    def test_restrictive_iptables_gets_an_insert_rule(self):
+        self.fake("iptables", '''printf 'iptables %s\\n' "$*" >> "$TEST_LOG"
+case "$*" in
+  *"-S INPUT"*) printf '%s\\n' "-P INPUT DROP" "-A INPUT -j REJECT" ;;
+  *"-C INPUT"*) exit 1 ;;
+  *"-I INPUT"*) exit 0 ;;
+esac''')
+        with unittest.mock.patch.dict(os.environ, self.env), \
+             unittest.mock.patch.object(self.install.os, "geteuid", lambda: 0):
+            self.install.allow_firewall_port(1112)
+        self.assertIn(
+            "iptables -I INPUT -p tcp --dport 1112 -j ACCEPT", self.log.read_text()
+        )
+
+    def test_unreachable_public_url_prints_firewall_guidance(self):
+        import argparse
+        args = argparse.Namespace(host="0.0.0.0", port=1112)
+        stdout = io.StringIO()
+        with unittest.mock.patch.object(self.install, "allow_firewall_port"), \
+             unittest.mock.patch.object(self.install, "summary_links",
+                                        lambda a: ("http://localhost:1112", "http://203.0.113.7:1112", None)), \
+             unittest.mock.patch.object(self.install.urllib.request, "build_opener",
+                                        side_effect=OSError("network unreachable")), \
+             unittest.mock.patch.object(self.install.sys, "stdout", stdout):
+            self.install.verify_public_access(args)
+        out = stdout.getvalue()
+        self.assertIn("Could not reach http://203.0.113.7:1112", out)
+        self.assertIn("Oracle Cloud VCN Security List", out)
+        self.assertIn("iptables -I INPUT -p tcp --dport 1112 -j ACCEPT", out)
+
+
 if __name__ == "__main__":
     unittest.main()

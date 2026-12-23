@@ -650,6 +650,77 @@ check_domain_dns() {
   fi
 }
 
+# Best-effort: allow inbound TCP on $1 in the host firewall. Cloud provider
+# firewalls (Oracle Cloud VCN / NSG, AWS security groups, ...) live outside the
+# VPS and are explained separately; a firewall error never fails the install.
+open_firewall_port() {
+  local port="$1" sudo_cmd="" rules policy=""
+  if [ "$(id -u)" -eq 0 ]; then sudo_cmd=""
+  elif have sudo; then sudo_cmd="sudo -n"
+  else
+    warn "No sudo access — allow inbound TCP $port in your OS firewall manually."
+    return 0
+  fi
+
+  if have ufw && $sudo_cmd ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    if ! $sudo_cmd ufw status 2>/dev/null | grep -Eq "(${port}/tcp|${port})[[:space:]]+ALLOW IN"; then
+      if $sudo_cmd ufw allow "${port}/tcp" >/dev/null 2>&1; then
+        ok "UFW: allowed inbound TCP $port"
+      else
+        warn "UFW: could not allow TCP $port (run: sudo ufw allow ${port}/tcp)"
+      fi
+    fi
+    return 0
+  fi
+
+  if have firewall-cmd && $sudo_cmd firewall-cmd --state 2>/dev/null | grep -qi '^running'; then
+    if $sudo_cmd firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 &&
+       $sudo_cmd firewall-cmd --reload >/dev/null 2>&1; then
+      ok "firewalld: allowed inbound TCP $port"
+    else
+      warn "firewalld: could not allow TCP $port (run: sudo firewall-cmd --permanent --add-port=${port}/tcp && sudo firewall-cmd --reload)"
+    fi
+    return 0
+  fi
+
+  if have iptables; then
+    rules="$($sudo_cmd iptables -S INPUT 2>/dev/null || true)"
+    policy="$(printf '%s\n' "$rules" | awk '$1 == "-P" { print $3 }' || true)"
+    if [ "$policy" = "DROP" ] || [ "$policy" = "REJECT" ] ||
+       printf '%s\n' "$rules" | grep -Eq '^-A INPUT .*(-j DROP|-j REJECT)'; then
+      if ! $sudo_cmd iptables -C INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+        if $sudo_cmd iptables -I INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+          ok "iptables: allowed inbound TCP $port"
+          # Persist across reboot when the distro provides a save helper.
+          if have netfilter-persistent; then
+            $sudo_cmd netfilter-persistent save >/dev/null 2>&1 || true
+          elif [ -d /etc/iptables ]; then
+            $sudo_cmd sh -c 'iptables-save > /etc/iptables/rules.v4' >/dev/null 2>&1 || true
+          fi
+        else
+          warn "iptables: could not allow TCP $port (run: sudo iptables -I INPUT -p tcp --dport ${port} -j ACCEPT)"
+        fi
+      fi
+      return 0
+    fi
+  fi
+}
+
+# The health check only proves localhost works. Also try the printed public URL
+# so a blocked cloud/OS firewall is called out before the user opens a browser.
+check_public_access() {
+  [ -n "$PUBLIC_ADDR" ] && [ "$PUBLIC_ADDR_PRIVATE" -eq 0 ] || return 0
+  local url="http://${PUBLIC_ADDR}:${PORT}/api/system/capabilities"
+  if curl -fsS -m 5 --noproxy '*' "$url" >/dev/null 2>&1; then
+    ok "Public link answered from this host: http://${PUBLIC_ADDR}:${PORT}"
+    return 0
+  fi
+  warn "Could not reach http://${PUBLIC_ADDR}:${PORT} from this host — if your browser cannot open it, a firewall is blocking TCP ${PORT}:"
+  echo "        • Cloud firewall: allow inbound TCP ${PORT} (Oracle Cloud VCN Security List / NSG, AWS security group, GCP firewall, ...)."
+  echo "        • OS firewall:    sudo ufw allow ${PORT}/tcp  |  sudo firewall-cmd --permanent --add-port=${PORT}/tcp && sudo firewall-cmd --reload  |  sudo iptables -I INPUT -p tcp --dport ${PORT} -j ACCEPT"
+  echo "        • Oracle Cloud Ubuntu images block custom ports with iptables by default even when the VCN allows them."
+}
+
 # Optional domain prompt. Pressing Enter (or having no terminal) skips HTTPS and
 # leaves Sushi on its plain http://<ip>:<port> URL.
 ask_domain() {
@@ -1369,6 +1440,11 @@ esac
 # ------------------------------------------------------------------- summary ---
 # curl may only have been installed during the build; try the public lookup again.
 [ -n "$PUBLIC_ADDR" ] || resolve_public_addr
+open_firewall_port "$PORT"
+if [ -n "$HTTPS_DOMAIN" ]; then
+  open_firewall_port 80
+  open_firewall_port 443
+fi
 SHOWN_HOST="localhost"
 # The IP link is always the direct way in; HTTPS (when configured) is on top.
 # A private address is not reachable from outside, so it is not offered as a URL.
@@ -1385,6 +1461,7 @@ if [ -n "$HTTPS_DOMAIN" ]; then
 else
   printf '\033[1;32m  Sushi is up!  %s\033[0m\n' "$IP_URL"
 fi
+check_public_access
 echo "  Local check:  http://${SHOWN_HOST}:${PORT}"
 echo "  Directory:    $INSTALL_DIR"
 echo "  Data:         Docker Compose volume 'sushi-data' (project-prefixed; or $INSTALL_DIR/data in Node mode) — back it up: auth.json + vault.enc.json"

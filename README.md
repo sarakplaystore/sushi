@@ -28,6 +28,24 @@ can open it right away. If Docker is missing, it runs the official Docker
 installation script with administrator privileges. Create an admin account and
 use HTTPS before exposing Sushi publicly.
 
+**If the installer says Sushi is up but Safari/Chrome says "Can't Connect to the
+Server"**: the health check only proves `127.0.0.1:<port>` works. The installer
+tries to open TCP `<port>` in the host firewall (`ufw`, `firewalld`, `iptables`)
+and then probes the public URL, warning you if it cannot be reached. Cloud
+providers have a *second* firewall outside the VPS that Sushi cannot change:
+on **Oracle Cloud**, allow inbound TCP `<port>` in the VCN **Security List /
+Network Security Group** *and* in Ubuntu's `iptables` (Oracle images block
+custom ports by default):
+
+```bash
+sudo iptables -I INPUT -p tcp --dport 3000 -j ACCEPT   # replace 3000 with your chosen port
+sudo netfilter-persistent save                          # if available, to keep it after reboot
+```
+
+On other providers, open the port in the security group / cloud firewall (AWS,
+GCP, Hetzner, Vultr, DigitalOcean), or equivalent OS commands
+(`sudo ufw allow 3000/tcp`, `sudo firewall-cmd --permanent --add-port=3000/tcp && sudo firewall-cmd --reload`).
+
 ### Uninstall from a VPS
 
 For an installation made with the default prebuilt Docker method, run the

@@ -93,10 +93,13 @@ function poolKey(creds: ConnectionCredentials): string {
   hash.update(`\0${Number(creds.port || 22)}`);
   hash.update(`\0${String(creds.username || "").trim()}`);
   hash.update(`\0${creds.authMethod || ""}`);
-  if (creds.authMethod === "privateKey" || creds.privateKey?.trim()) {
-    hash.update(`\0key\0${creds.privateKey || ""}\0${creds.passphrase || ""}`);
-  } else {
-    hash.update(`\0pw\0${creds.password || ""}`);
+  // A host may offer both a private key (tried first) and a password (fallback);
+  // include both so different credential pairs never share a pooled connection.
+  if (creds.privateKey?.trim()) {
+    hash.update(`\0key\0${creds.privateKey}\0${creds.passphrase || ""}`);
+  }
+  if (creds.password) {
+    hash.update(`\0pw\0${creds.password}`);
   }
   return hash.digest("hex").slice(0, 32);
 }

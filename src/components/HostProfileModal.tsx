@@ -539,6 +539,9 @@ export function HostProfileModal({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-slate-300">
                   Authentication Method
+                  <span className="ml-1.5 text-[10px] font-normal text-slate-500">
+                    key first, then password
+                  </span>
                 </span>
                 <div className="flex rounded-lg bg-[#0b0e14] p-0.5">
                   <button
@@ -704,6 +707,11 @@ export function HostProfileModal({
                         </p>
                       )}
                     </div>
+                  )}
+                  {password.trim() && (
+                    <p className="text-[11px] text-slate-500">
+                      Your saved password is kept as a fallback if the server rejects the private key.
+                    </p>
                   )}
                 </div>
               )}

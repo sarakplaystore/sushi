@@ -234,6 +234,18 @@ else printf '%s' '{"mode":"vps","websocketSsh":true}'; fi''')
         self.assertIn("it is behind NAT", result.stdout)
         self.assertNotIn("http://10.0.0.5:4321 (direct", result.stdout)
 
+    def test_public_ip_falls_back_to_cloud_metadata(self):
+        self.fake("curl", '''printf "curl %s\\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *meta-data/public-ipv4*) printf '%s' "203.0.113.9"; exit 0 ;;
+  *) printf '%s' '{"mode":"vps","websocketSsh":true}'; exit 0 ;;
+esac''')
+        result = self.run_installer("--port", "4321", "--build")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("http://203.0.113.9:4321", result.stdout)
+        self.assertIn("curl -fsS -m 2 http://169.254.169.254/latest/meta-data/public-ipv4",
+                      self.log.read_text())
+
     def test_domain_prompt_is_optional_and_skips_https_on_enter(self):
         code, output = self.run_piped_tty(["build", ""], "--port", "8089")
         self.assertEqual(code, 0, output)

@@ -538,6 +538,18 @@ PUBLIC_IP_ENDPOINTS = (
     "https://api.ipify.org",
     "https://ifconfig.me/ip",
     "https://icanhazip.com",
+    "https://checkip.amazonaws.com",
+)
+
+# Cloud metadata fallbacks for when outbound echo lookups are blocked.
+# (Oracle Cloud IMDS exposes only the private VCN IP; its NAT is 1:1, so the
+# echo services above are what reveal the public address there.)
+PUBLIC_IP_METADATA = (
+    ((), "http://169.254.169.254/latest/meta-data/public-ipv4"),
+    ((("Metadata-Flavor", "Google"),),
+     "http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip"),
+    ((("Metadata", "true"),),
+     "http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIp?api-version=2021-02-01&format=text"),
 )
 
 
@@ -590,6 +602,16 @@ def detect_public_ip() -> str | None:
     for endpoint in PUBLIC_IP_ENDPOINTS:
         try:
             with urllib.request.urlopen(endpoint, timeout=3) as response:
+                candidate = response.read(64).decode("ascii", "replace").strip()
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+        if valid_ipv4(candidate):
+            return candidate
+
+    for headers, url in PUBLIC_IP_METADATA:
+        try:
+            request = urllib.request.Request(url, headers=dict(headers))
+            with urllib.request.urlopen(request, timeout=2) as response:
                 candidate = response.read(64).decode("ascii", "replace").strip()
         except (urllib.error.URLError, OSError, ValueError):
             continue
@@ -1335,7 +1357,10 @@ def print_summary(args: argparse.Namespace, target: str, pid: str | None = None,
         print(f"  Open:      {Style.bold(local_url)}")
         if private_ip:
             print(f"  Note:      this host's own address is http://{private_ip}:{args.port} "
-                  + Style.dim("(private - open your provider's public IP instead)"))
+                  + Style.dim("(private - open your provider's public IP instead, or set SUSHI_PUBLIC_IP=<ip> and rerun)"))
+        else:
+            print("  Note:      could not detect the public IP — open your provider's public IP, "
+                  + Style.dim("or set SUSHI_PUBLIC_IP=<ip> and rerun"))
     print(f"  Directory: {target}")
     print(f"  Data:      {args.data_dir or os.path.join(target, 'data')}  {Style.dim('(back this up — account + encrypted vault)')}")
     print()

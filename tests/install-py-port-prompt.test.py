@@ -647,6 +647,22 @@ class PublicAddressUnitTest(unittest.TestCase):
                                         lambda *a, **k: next(answers)):
             self.assertEqual(self.install.detect_public_ip(), "203.0.113.7")
 
+    def test_cloud_metadata_fallback_when_echo_lookups_fail(self):
+        seen = []
+
+        def fake_urlopen(request, timeout=None):
+            url = request.full_url if hasattr(request, "full_url") else request
+            seen.append(url)
+            if url.startswith("http://169.254.169.254/latest/meta-data/"):
+                return io.BytesIO(b"203.0.113.9\n")
+            raise urllib.error.URLError("echo service offline")
+
+        with unittest.mock.patch.dict(os.environ, {}, clear=True), \
+             unittest.mock.patch.object(self.install.urllib.request, "urlopen", fake_urlopen):
+            self.assertEqual(self.install.detect_public_ip(), "203.0.113.9")
+        self.assertIn("https://api.ipify.org", seen)
+        self.assertIn("http://169.254.169.254/latest/meta-data/public-ipv4", seen)
+
     def test_falls_back_to_the_interface_address(self):
         class FakeSocket:
             def __init__(self, *args, **kwargs):
@@ -728,6 +744,7 @@ class SummaryLinkTest(unittest.TestCase):
         out = self.summary(detected=None)
         self.assertIn("Open:      http://localhost:3000", out)
         self.assertNotIn("private", out)
+        self.assertIn("SUSHI_PUBLIC_IP=<ip>", out)
 
     def test_explicit_bind_host_is_used_without_detection(self):
         out = self.summary(host="127.0.0.1", detected="203.0.113.7")

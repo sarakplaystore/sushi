@@ -52,6 +52,8 @@ assert.match(py, /def install_with_rust/, "install.py implements the Rust path")
 assert.match(py, /def ensure_rustc/, "install.py can provision rustc when it is missing");
 assert.match(py, /sh\.rustup\.rs/, "installs Rust through rustup");
 assert.match(py, /install\.rs/, "compiles the standalone Rust installer");
+const rustPyPath = py.slice(py.indexOf("def install_with_rust"), py.indexOf("# node install path"));
+assert.ok(!rustPyPath.includes("require_node"), "install.py's Rust path does not require preinstalled Node.js");
 assert.match(py, /detect_public_ip/, "detects the server's public IPv4 for the summary link");
 assert.match(py, /SUSHI_PUBLIC_IP/, "lets SUSHI_PUBLIC_IP override the detected address");
 assert.match(py, /Local:/, "shows localhost as the local check beside the public link");
@@ -77,6 +79,10 @@ assert.ok(help.includes("prompted interactively"), "--help explains the interact
 assert.ok(help.includes("--prebuilt"), "--help documents --prebuilt");
 assert.ok(help.includes("--node"), "--help documents --node");
 assert.ok(help.includes("--rust"), "--help documents --rust");
+assert.ok(
+  help.replace(/\s+/g, " ").includes("installs rustc and Node.js 22 if missing"),
+  "--rust documents automatic Node.js installation"
+);
 assert.equal(run("python3", ["install.py", "--version"]).trim(), "Sushi installer 1.0.0");
 
 // ---- shell installer ------------------------------------------------------------
@@ -97,6 +103,12 @@ assert.match(sh, /--port|--https|--prebuilt|--node|--rust/, "documents its flags
 assert.match(sh, /4\) Rust installer/, "numbers the Rust installer as option 4");
 assert.match(sh, /ensure_rustc/, "install-vps.sh can provision rustc when it is missing");
 assert.match(sh, /install\.rs/, "compiles and runs the standalone Rust installer");
+assert.match(sh, /prepare_rust_node_path/, "the shell Rust path reuses the Node.js installed by install.rs");
+const rustBranch = sh.slice(sh.indexOf("\n  rust)\n"));
+assert.ok(
+  !rustBranch.slice(0, rustBranch.indexOf("\n  node)\n")).includes("ensure_node"),
+  "the Rust path does not require preinstalled Node.js or an upgrade prompt"
+);
 assert.match(sh, /\.sushi\/install-method/, "detects a Rust installation on upgrade");
 assert.match(sh, /--build/, "supports the build-from-source path");
 assert.match(sh, /Install method/, "prompts for the install method");
@@ -124,7 +136,13 @@ const rs = read("install.rs");
 assert.match(rs, /^\/\/ Sushi — one-click installer written in Rust/m, "install.rs introduces itself as the Rust installer");
 assert.match(rs, /^use std::/m, "install.rs uses only the Rust standard library");
 assert.ok(!/extern crate|reqwest|tokio|serde/.test(rs), "install.rs has no third-party crates");
-assert.match(rs, /MIN_NODE_MAJOR: u32 = 22/, "the Rust installer also refuses Node older than 22");
+assert.match(rs, /MIN_NODE_MAJOR: u32 = 22/, "the Rust installer targets Node 22 or newer");
+assert.match(rs, /fn ensure_node\(\) -> NodeRuntime/, "the Rust installer provisions Node.js itself");
+assert.ok(!/fn require_node\(/.test(rs), "the Rust installer no longer aborts when Node.js is missing");
+assert.match(rs, /SHASUMS256\.txt/, "verifies the Node.js archive against official SHA-256 sums");
+assert.match(rs, /\.sushi-node/, "installs Node.js into a user-level directory without root");
+assert.match(rs, /"PATH", self\.path\.as_str\(\)/, "puts the bundled Node.js first on PATH for npm");
+assert.match(rs, /node-bin/, "records the bundled Node.js path for shell steps");
 assert.match(rs, /HEALTH_PATH[^\n]*\/api\/system\/capabilities/, "the Rust installer health-checks the real endpoint");
 assert.match(rs, /"ci", "--no-audit", "--no-fund"/, "the Rust installer runs npm ci");
 assert.match(rs, /"run", "build"/, "the Rust installer builds before starting");

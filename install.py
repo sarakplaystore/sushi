@@ -16,7 +16,8 @@ Sushi — one-click installer (Python 3.9+, no third-party packages).
 Without --port or a PORT environment variable, the installer asks for the web UI
 port before doing anything else. Likewise, without --docker / --prebuilt / --node
 it asks how to install (option 4 compiles and runs the std-only Rust installer
-in install.rs, which then does the same source install) — pressing Enter accepts a recommendation that is checked
+in install.rs, which installs Node.js 22 itself if needed and then does the same
+source install) — pressing Enter accepts a recommendation that is checked
 against this VPS's specs (RAM, CPUs, free disk, Docker): the pull-and-run
 prebuilt image when Docker works and the machine has the headroom for it, the
 lighter Node.js install otherwise (the Docker build from source is the heaviest
@@ -1183,7 +1184,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--docker", action="store_true", help="force Docker Compose with a build from source (Sushi + guacd)")
     parser.add_argument("--prebuilt", action="store_true", help="pull the published Sushi image instead of building (fastest; Docker must work)")
     parser.add_argument("--node", action="store_true", help="force the Node.js install (no Docker)")
-    parser.add_argument("--rust", action="store_true", help="install with the Rust installer (installs rustc if missing, compiles install.rs, then installs + builds from source)")
+    parser.add_argument("--rust", action="store_true", help="install with the Rust installer (installs rustc and Node.js 22 if missing, compiles install.rs, then installs + builds from source)")
     parser.add_argument("--foreground", action="store_true", help="keep the server attached to this terminal")
     parser.add_argument("--no-start", action="store_true", help="install and build, but do not start the server")
     parser.add_argument("--timeout", type=int, default=180, help="seconds to wait for the health check (default: 180)")

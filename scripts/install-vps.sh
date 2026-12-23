@@ -42,6 +42,8 @@ PUBLIC_ADDR_PRIVATE=0 # 1 when the address we found is only local/private
 FORCED_METHOD=""      # explicit --build / --prebuilt / --node / --rust, last flag wins
 MODE="build"          # the effective install method (build | prebuilt | node | rust)
 INSTALL_DIR="${SUSHI_DIR:-$PWD/sushi}"
+SUSHI_NODE_DIR="${SUSHI_NODE_DIR:-}"
+case "$SUSHI_NODE_DIR" in ""|/*) ;; *) SUSHI_NODE_DIR="$PWD/$SUSHI_NODE_DIR" ;; esac
 WAIT_SECONDS=180
 ASSUME_YES=0
 REINSTALL=0
@@ -73,8 +75,8 @@ Usage: bash install-vps.sh [options]
   --build           Build the image from source with Docker Compose
   --prebuilt        Pull the published image instead of building (fastest)
   --node            Install with Node.js instead of Docker
-  --rust            Install with the Rust installer (installs rustc if missing,
-                    compiles install.rs, then installs + builds from source)
+  --rust            Install with the Rust installer (installs rustc and Node.js 22
+                    if missing, compiles install.rs, then installs + builds from source)
   --https DOMAIN    Configure Caddy for HTTPS on DOMAIN (alias: --domain)
   --domain DOMAIN   Same as --https
   --no-domain       Skip the optional "domain for HTTPS" prompt
@@ -809,6 +811,22 @@ ensure_node() {
   ok "Node.js $(node -v) installed"
 }
 
+# install.rs provisions Node.js 22 itself (in ~/.sushi-node or SUSHI_NODE_DIR),
+# so shell-driven Rust steps use that runtime when it exists.
+prepare_rust_node_path() {
+  local bin=""
+  if [ -f "$INSTALL_DIR/.sushi/node-bin" ]; then
+    bin="$(tr -d '\r\n' < "$INSTALL_DIR/.sushi/node-bin")"
+  fi
+  if [ -z "$bin" ] || [ ! -x "$bin/npm" ]; then
+    bin="${SUSHI_NODE_DIR:-$HOME/.sushi-node}/bin"
+  fi
+  if [ -x "$bin/npm" ]; then
+    export PATH="$bin:$PATH"
+    ok "Using Node.js from $bin"
+  fi
+}
+
 # ------------------------------------------------------------------- source ---
 ensure_source() {
   ensure_git_and_curl
@@ -1187,7 +1205,7 @@ start_host_sushi() {
   write_env
   bold "Starting Sushi on port $PORT…"
   # install.rs always uses <dir>/data; match it so later upgrades find the account.
-  [ "$MODE" != rust ] || export DATA_DIR="$INSTALL_DIR/data"
+  [ "$MODE" != rust ] || { export DATA_DIR="$INSTALL_DIR/data"; prepare_rust_node_path; }
   PORT="$PORT" HOST=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 nohup npm start > sushi.log 2>&1 &
   echo $! > sushi.pid
   wait_for_http || die "Sushi did not become healthy. Check $INSTALL_DIR/sushi.log."
@@ -1299,8 +1317,8 @@ case "$MODE" in
     fi
     # Switching: install.rs only builds (--no-start), so the old version is
     # removed after the build succeeds. It gets no --upgrade: a modified
-    # checkout must not stop the reinstall.
-    ensure_node
+    # checkout must not stop the reinstall. Node.js 22 is provisioned by
+    # install.rs itself, so no preinstalled Node.js is needed here either.
     ensure_source
     [ "$PREVIOUS" != node ] || stop_recorded_sushi
     remove_node_artifacts # stale dependencies would make install.rs skip npm ci

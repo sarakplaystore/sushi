@@ -997,6 +997,48 @@ esac''')
         self.assertIn("did not become healthy", result.stderr)
         self.assertNotIn("Sushi is up!", result.stdout)
 
+    def test_ufw_port_is_opened_and_public_failure_is_explained(self):
+        # The reported screenshot: public IP link printed, then Safari says
+        # "Can't Connect to the Server" because the port was never opened.
+        self.fake("ufw", '''printf "ufw %s\\n" "$*" >> "$TEST_LOG"
+if [ "$1" = status ]; then echo "Status: active"; fi''')
+        self.fake("curl", '''printf "curl %s\\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *--noproxy*) exit 7 ;;
+  *ipify*|*ifconfig*|*icanhazip*) printf '%s' "$TEST_CURL_IP"; exit 0 ;;
+esac
+printf '%s' '{"mode":"vps","websocketSsh":true}' ''')
+        env = {**self.env, "TEST_CURL_IP": "203.0.113.7"}
+        result = self.run_installer("--port", "1112", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("Sushi is up!  http://203.0.113.7:1112", result.stdout)
+        self.assertIn("ufw allow 1112/tcp", self.log.read_text())
+        self.assertIn("Could not reach http://203.0.113.7:1112", result.stdout)
+        self.assertIn("Cloud firewall", result.stdout)
+        self.assertIn("Oracle Cloud VCN Security List", result.stdout)
+        self.assertIn("iptables", result.stdout)
+
+    def test_restrictive_iptables_gets_an_insert_rule(self):
+        self.fake("iptables", '''printf "iptables %s\\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *"-S INPUT"*) printf '%s\\n' "-P INPUT DROP" "-A INPUT -j REJECT --reject-with icmp-host-prohibited" ;;
+  *"-C INPUT"*) exit 1 ;;
+  *"-I INPUT"*) exit 0 ;;
+esac''')
+        self.fake("curl", '''printf "curl %s\\n" "$*" >> "$TEST_LOG"
+case "$*" in
+  *--noproxy*) exit 7 ;;
+  *ipify*|*ifconfig*|*icanhazip*) printf '%s' "$TEST_CURL_IP"; exit 0 ;;
+esac
+printf '%s' '{"mode":"vps","websocketSsh":true}' ''')
+        env = {**self.env, "TEST_CURL_IP": "203.0.113.7"}
+        result = self.run_installer("--port", "1112", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn(
+            "iptables -I INPUT -p tcp --dport 1112 -j ACCEPT", self.log.read_text()
+        )
+        self.assertIn("iptables: allowed inbound TCP 1112", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

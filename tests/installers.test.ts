@@ -123,6 +123,12 @@ assert.match(sh, /detect_public_ip/, "detects the server's public IPv4 for the s
 assert.match(sh, /Domain for HTTPS \(optional/, "offers an optional domain prompt");
 assert.match(sh, /--no-domain/, "can skip the domain prompt");
 assert.match(sh, /VPS IP link/, "prints the direct IP link next to an HTTPS URL");
+assert.match(sh, /open_firewall_port/, "opens the chosen port in the host firewall");
+assert.match(sh, /check_public_access/, "checks the printed public URL after local health");
+assert.match(sh, /Oracle Cloud VCN Security List/, "explains cloud provider ingress rules");
+assert.match(py, /def allow_firewall_port/, "Python installer opens the host firewall");
+assert.match(py, /def verify_public_access/, "Python installer diagnoses blocked public URLs");
+assert.match(py, /Oracle Cloud VCN Security List/, "Python installer explains cloud ingress rules");
 const shHelp = run("bash", ["scripts/install-vps.sh", "--help"]);
 assert.ok(shHelp.includes("--prebuilt") && shHelp.includes("--https"), "--help shows real options");
 assert.ok(shHelp.includes("--domain") && shHelp.includes("--no-domain"), "shell --help documents the domain options");
@@ -152,6 +158,9 @@ assert.match(rs, /"--upgrade"/, "the Rust installer can upgrade in place");
 assert.match(rs, /SUSHI_AUTH_SECRET=/, "the Rust installer generates the auth secret in .env");
 assert.match(rs, /install-method/, "the Rust installer records its install method for upgrades");
 assert.match(rs, /Web UI port/, "the Rust installer prompts for the web UI port when omitted");
+assert.match(rs, /fn allow_firewall_port/, "the Rust installer opens the host firewall");
+assert.match(rs, /fn verify_public_access/, "the Rust installer diagnoses blocked public URLs");
+assert.match(rs, /Oracle Cloud VCN Security List/, "the Rust installer explains cloud ingress rules");
 // When a Rust compiler is available, prove the single file really compiles and
 // runs; environments without rustc still get the source assertions above.
 if (spawnSync("rustc", ["--version"], { encoding: "utf8" }).status === 0) {

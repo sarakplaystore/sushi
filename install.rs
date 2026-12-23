@@ -1247,6 +1247,110 @@ fn detect_public_ip() -> Option<String> {
     }
 }
 
+/// Best-effort: allow inbound TCP `port` in the host firewall (never fatal).
+/// Cloud provider firewalls (Oracle Cloud VCN / NSG, AWS security groups, ...)
+/// live outside the VPS and are explained separately.
+fn allow_firewall_port(port: u16) {
+    let sudo = match run_capture("id", &["-u"], None) {
+        Some(uid) if uid.trim() == "0" => "",
+        _ => "sudo -n ",
+    };
+    let sh = |script: &str| run_capture("sh", &["-c", script], None);
+
+    if sh(&format!("{sudo}ufw status 2>/dev/null"))
+        .map(|status| status.to_lowercase().contains("status: active"))
+        .unwrap_or(false)
+    {
+        let status = sh(&format!("{sudo}ufw status 2>/dev/null")).unwrap_or_default();
+        let allowed = status.lines().any(|line| {
+            let lower = line.to_lowercase();
+            lower.contains("allow in")
+                && (lower.contains(&format!("{port}/tcp")) || lower.contains(&format!(" {port} ")))
+        });
+        if !allowed {
+            if sh(&format!("{sudo}ufw allow {port}/tcp >/dev/null 2>&1")).is_some() {
+                ok(&format!("UFW: allowed inbound TCP {port}"));
+            } else {
+                warn(&format!("UFW: could not allow TCP {port} (run: sudo ufw allow {port}/tcp)"));
+            }
+        }
+        return;
+    }
+
+    if sh(&format!("{sudo}firewall-cmd --state 2>/dev/null"))
+        .map(|state| state.trim().eq_ignore_ascii_case("running"))
+        .unwrap_or(false)
+    {
+        if sh(&format!(
+            "{sudo}firewall-cmd --permanent --add-port={port}/tcp >/dev/null 2>&1 && {sudo}firewall-cmd --reload >/dev/null 2>&1"
+        ))
+        .is_some()
+        {
+            ok(&format!("firewalld: allowed inbound TCP {port}"));
+        } else {
+            warn(&format!(
+                "firewalld: could not allow TCP {port} (run: sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload)"
+            ));
+        }
+        return;
+    }
+
+    if let Some(rules) = sh(&format!("{sudo}iptables -S INPUT 2>/dev/null")) {
+        let restricts = rules.lines().any(|line| {
+            (line.starts_with("-P INPUT DROP") || line.starts_with("-P INPUT REJECT"))
+                || (line.starts_with("-A INPUT")
+                    && (line.contains("-j DROP") || line.contains("-j REJECT")))
+        });
+        if restricts {
+            let allowed = sh(&format!(
+                "{sudo}iptables -C INPUT -p tcp --dport {port} -j ACCEPT >/dev/null 2>&1"
+            ))
+            .is_some();
+            if !allowed {
+                if sh(&format!(
+                    "{sudo}iptables -I INPUT -p tcp --dport {port} -j ACCEPT >/dev/null 2>&1"
+                ))
+                .is_some()
+                {
+                    ok(&format!("iptables: allowed inbound TCP {port}"));
+                    let _ = sh(&format!("{sudo}netfilter-persistent save >/dev/null 2>&1"));
+                } else {
+                    warn(&format!(
+                        "iptables: could not allow TCP {port} (run: sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT)"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The health check only proves localhost works. Also try the printed public URL
+/// so a blocked cloud/OS firewall is called out before the user opens a browser.
+fn verify_public_access(config: &Config, port: u16) {
+    allow_firewall_port(port);
+    if config.host != "0.0.0.0" && config.host != "::" {
+        return;
+    }
+    let detected = match detect_public_ip() {
+        Some(ip) if !is_private_ipv4(&ip) => ip,
+        _ => return,
+    };
+    let url = format!("http://{detected}:{port}{HEALTH_PATH}");
+    if run_capture("curl", &["-fsS", "-m", "5", "--noproxy", "*", url.as_str()], None)
+        .map(|body| body.contains("\"mode\""))
+        .unwrap_or(false)
+    {
+        ok(&format!("Public link answered from this host: http://{detected}:{port}"));
+        return;
+    }
+    warn(&format!(
+        "Could not reach http://{detected}:{port} from this host — if your browser cannot open it, a firewall is blocking TCP {port}:"
+    ));
+    println!("  Cloud firewall: allow inbound TCP {port} (Oracle Cloud VCN Security List / NSG, AWS security group, GCP firewall, ...).");
+    println!("  OS firewall:    sudo ufw allow {port}/tcp  |  sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload  |  sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT");
+    println!("  Oracle Cloud Ubuntu images block custom ports with iptables by default even when the VCN allows them.");
+}
+
 fn print_summary(config: &Config, target: &Path, port: u16, data_dir: &Path, pid: Option<u32>) {
     println!();
     println!("  {}", styled("1;32", "Sushi is up."));
@@ -1473,6 +1577,7 @@ fn run_install(config: &Config, target: &Path, port: u16) {
     }
 
     print_summary(config, target, port, &data_dir, Some(pid));
+    verify_public_access(config, port);
 }
 
 fn main() {

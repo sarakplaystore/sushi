@@ -22,9 +22,12 @@ curl -fsSL https://raw.githubusercontent.com/sarakplaystore/sushi/main/scripts/i
 
 Choose the web UI port when prompted (default: **3000**), then optionally enter a
 domain (press **Enter** to skip) if you want Caddy in front of it with automatic
-HTTPS. The installer builds Sushi and starts it with Docker Compose and guacd,
-then prints the server's public IP link — e.g. `http://203.0.113.10:3000` — so you
-can open it right away. If Docker is missing, it runs the official Docker
+HTTPS. The installer checks your VPS's specs (RAM, free disk, CPUs) and picks
+the lightest fitting method — the prebuilt Docker image when it fits, otherwise
+the Node.js install — then starts Sushi (with Docker Compose and guacd for the
+Docker methods) and prints the ready-to-open URL, e.g.
+`http://<your-vps-ip>:3000`. See [Minimum VPS specs](#minimum-vps-specs-per-install-method)
+for the exact requirements. If Docker is missing, it runs the official Docker
 installation script with administrator privileges. Create an admin account and
 use HTTPS before exposing Sushi publicly.
 
@@ -38,8 +41,8 @@ changed from inside the VPS), you can open Sushi **right now over SSH** — no
 firewall changes needed, because SSH port 22 is already allowed:
 
 ```bash
-# On your Mac/PC (replace ubuntu and 193.123.115.76 with your SSH user and VPS IP):
-ssh -N -L 1112:127.0.0.1:1112 ubuntu@193.123.115.76
+# On your Mac/PC (replace <ssh-user> and <your-vps-ip> with your SSH user and VPS IP):
+ssh -N -L 1112:127.0.0.1:1112 <ssh-user>@<your-vps-ip>
 # Then open http://localhost:1112 in Safari
 ```
 
@@ -430,7 +433,7 @@ For example, a CSV can be:
 
 ```csv
 Groups,Label,Tags,Hostname/IP,Protocol,Port,Username,Password
-Production,Web 1,"web,prod",192.0.2.10,ssh,2222,deploy,"example password"
+Production,Web 1,"web,prod",server1.example.com,ssh,2222,deploy,"example password"
 ```
 
 Embedded plaintext private keys are added to the keychain. **File paths are not
@@ -641,6 +644,28 @@ Docker is the primary setup; the other deployment methods remain available:
 | **Node.js 22 only** | `git clone https://github.com/sarakplaystore/sushi.git && cd sushi && npm ci && npm run build && npm start` | The manual equivalent |
 | **Vercel** | Import the repo, add Turso/Firestore/Redis | See [Deploy to Vercel](#3-deploy-to-vercel--optional-companion-gateway-vps-railway-or-render) |
 | **Vercel + native PTY** | Vercel for the UI, Railway or Render for [`Dockerfile.gateway`](Dockerfile.gateway) | See [Deploy to Vercel](#3-deploy-to-vercel--optional-companion-gateway-vps-railway-or-render) — no server to maintain |
+
+### Minimum VPS specs per install method
+
+The installer reads total RAM (`/proc/meminfo`), free disk on the installation
+directory (`df`) and logical CPU count (`nproc`), then picks the easiest method
+that fits when you press Enter at the method prompt. Unknown readings never
+block, but choosing a method below its minimums prints a warning. Override the
+detection with `SUSHI_ASSUME_RAM_MB`, `SUSHI_ASSUME_DISK_GB` and
+`SUSHI_ASSUME_CPUS` when needed.
+
+| Method | RAM | Free disk | CPUs |
+| --- | --- | --- | --- |
+| Prebuilt Docker image (`--prebuilt`, option 1) | ≥1536 MB (1.5 GB) | ≥5 GB | ≥1 |
+| Node.js without Docker (`--node`, option 3) | ≥768 MB | ≥3 GB | ≥1 |
+| Rust installer (`--rust`, option 4) | ≥768 MB | ≥5 GB | ≥1 |
+| Docker source build (`--build`, option 2) | ≥3072 MB (3 GB) | ≥10 GB | ≥2 |
+
+The source build is the heaviest and is never auto-selected — choose option **2**
+or pass `--build` explicitly. When the prebuilt image does not fit, Enter falls
+back to the lighter Node.js install; if Docker is unavailable it also defaults
+to Node.js. Live RDP via `guacd` needs extra RAM/disk beyond these minimums, and
+a small swap file helps Node.js builds on 1 GB machines.
 
 Useful installer flags: `--port 8080`, `--dir ~/sushi`, `--https your.domain` (adds Caddy with
 automatic HTTPS; `--domain your.domain` is an alias), `--no-domain` (skip the optional domain
